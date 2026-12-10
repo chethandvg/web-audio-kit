@@ -4,6 +4,20 @@ All notable changes are listed here. The format follows [Keep a Changelog](https
 
 ## [Unreleased]
 
+### Added
+
+- Our own Apple Lossless (ALAC) reader, a port to JavaScript of Apple's open-source ALAC decoder (Apache-2.0; Apple's notice is in NOTICE and in `js/alac.js`), with a small MP4 reader (`js/mp4.js`): mono and stereo, 16, 20, 24 and 32 bits, the moov before or after the sound, any number of stsc entries, stco or co64. `decodeFile` uses it when the browser cannot read an MP4 whose sound is ALAC (measured with Soundcheck on 10 Dec 2026: the owner's Android phone and the laptop's browsers refuse it), in a module Worker, so that the page is not blocked while a long file decodes. It refuses fragmented MP4, more than two channels and broken files with a reason in plain words ("the file is damaged 1:23 into its sound"). Packets of up to 16 384 sample frames are read, Apple's own limit.
+- `samplesOf(frames, channels)` in `device.js`: the samples a deck keeps of a track (frames times channels, at most two, at the track's own rate), against which `engineLimits`' `trackSamples` is counted.
+- `decodeFile(ctx, bytes, { maxSamples, transfer })`: our readers (ALAC and AIFF) refuse a sound of more samples than `maxSamples`, counted by `samplesOf` (an Error named TooLongError, with the sound's `frames`, `rate` and `channels`), before they ask for its memory; `transfer` moves the bytes to the ALAC worker instead of copying them. Errors from the worker keep their name and fields (RangeError when the memory is not there).
+- `mp4Header(blob)` and `soundHeader(bytes)`: an MP4 file's sound length (from its media header), rate and channels, reading only the box headers and the moov box.
+- `soundFormat` and `formatOf`: name what is inside a music file, in plain words for messages: the sound of an MP4 file (AAC, MP3, Apple Lossless, FLAC, Opus, Dolby Digital, Dolby Digital Plus, Dolby AC-4, uncompressed PCM, A-law and µ-law telephone sound, AMR, others by their four-letter code), WAV (with its format when it is not PCM), AIFF, AIFF-C, FLAC, Ogg Opus, Ogg Vorbis, MP3 (MP1 and MP2 only when a second frame header confirms it), AAC in ADTS, WebM, Matroska, CAF. `soundFormat` also gives a media type, to ask the browser whether it plays that format, and none where a type would name only the container (WebM, Matroska, CAF, Ogg or WAV whose sound is not found, AIFF-C of another compression).
+- When our own reader tries a file and cannot read it, `decodeFile`'s Error carries `reader` and says why in plain words. The settings table's `ownReaders` lists `alac`.
+- Tests: Apple Lossless files made by ffmpeg 8.0.1 and by a small test writer (for 20 and 32 bits), each checked sample by sample against its source and ffmpeg's decode; broken copies, whose messages are checked for jargon; hostile files (hours of sound in a few MB, a sample table that claims 2^32 - 1 packets, a million empty boxes); the worker's messages; the names of 30 kinds of file and of text that only starts like MPEG audio; in Chromium and Firefox, the browser's decoder against our reader, and the speed of a 5-minute file.
+
+### Fixed
+
+- `readAiff` no longer fails with a RangeError on a file whose sound chunk starts past its end or whose COMM chunk is cut off. Its messages are in plain words, and it takes `maxSamples` too.
+
 ## [0.1.0] - 2026-12-10
 
 ### Added

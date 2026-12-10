@@ -38,7 +38,10 @@ test('other files are told apart, and broken ones refused', async () => {
   const ulaw = new Uint8Array(read('s16-sowt-22050.aifc'));
   const at = Buffer.from(ulaw).indexOf('sowt');
   ulaw.set(new TextEncoder().encode('ulaw'), at);
-  assert.throws(() => readAiff(ulaw.buffer), /compression "ulaw"/);
+  assert.throws(() => readAiff(ulaw.buffer), /its sound is µ-law telephone sound, which this reader does not read/);
+  ulaw.set(new TextEncoder().encode('Xy12'), at);
+  assert.throws(() => readAiff(ulaw.buffer), /its sound is stored as “Xy12”, which this reader does not read/);
+  assert.throws(() => readAiff(new TextEncoder().encode('FORM\0\0\0\x04AIFF').buffer), /the AIFF file lacks its format details or its sound/);
   // Cut short: only the whole frames that are there.
   const cut = read('s16-stereo-44100.aiff').slice(0, 1000);
   assert.ok(readAiff(cut).channels[0].length < FRAMES);

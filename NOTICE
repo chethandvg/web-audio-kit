@@ -3,3 +3,7 @@ Copyright 2026 Chethan Dandebala Venkatarama
 
 This product includes work developed by Chethan Dandebala Venkatarama (https://github.com/chethandvg),
 part of Frequencies of Life (https://chethandvg.github.io/frequencies-of-life/).
+
+The Apple Lossless (ALAC) reader (bindings/wasm/js/alac.js) is a port to JavaScript of Apple's ALAC
+decoder (https://github.com/macosforge/alac), licensed under the Apache License, Version 2.0:
+Copyright (c) 2011 Apple Inc. All rights reserved.

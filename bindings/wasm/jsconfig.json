@@ -10,5 +10,5 @@
     "lib": ["es2022", "dom"],
     "skipLibCheck": true
   },
-  "include": ["js/table.js", "js/host.js", "js/rig.js", "js/decode.js", "js/device.js", "js/index.js"]
+  "include": ["js/table.js", "js/host.js", "js/rig.js", "js/decode.js", "js/mp4.js", "js/alac.js", "js/alac-worker.js", "js/device.js", "js/index.js"]
 }

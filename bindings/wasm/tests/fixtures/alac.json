@@ -1,0 +1,42 @@
+{
+  "alac-s16-stereo-44100.m4a": {
+    "frames": 12588,
+    "source": "e7619d9ebd26d5779523b2cc2be0c533680d24a4ce07327a972b47e8868a3951",
+    "ffmpeg": "e7619d9ebd26d5779523b2cc2be0c533680d24a4ce07327a972b47e8868a3951"
+  },
+  "alac-s16-stereo-44100-faststart.m4a": {
+    "frames": 12588,
+    "source": "e7619d9ebd26d5779523b2cc2be0c533680d24a4ce07327a972b47e8868a3951",
+    "ffmpeg": "e7619d9ebd26d5779523b2cc2be0c533680d24a4ce07327a972b47e8868a3951"
+  },
+  "alac-s16-mono-22050.m4a": {
+    "frames": 12588,
+    "source": "d8045f2f19e108c262a9c270304d196c6904228ff62c629ad304fc979b108672",
+    "ffmpeg": "d8045f2f19e108c262a9c270304d196c6904228ff62c629ad304fc979b108672"
+  },
+  "alac-s24-stereo-48000.m4a": {
+    "frames": 1300,
+    "source": "f92ec70daaadbdd75e05b3bc9169edc46283c205460576f1779f447b2be6c4a4",
+    "ffmpeg": "f92ec70daaadbdd75e05b3bc9169edc46283c205460576f1779f447b2be6c4a4"
+  },
+  "alac-s20-stereo-44100.m4a": {
+    "frames": 1174,
+    "source": "fb00690524211fd318bbb87026d899a44d71b849a359eab3316dd7d032932324",
+    "ffmpeg": "fb00690524211fd318bbb87026d899a44d71b849a359eab3316dd7d032932324"
+  },
+  "alac-s20-mono-48000.m4a": {
+    "frames": 1174,
+    "source": "c54463dfcb1955292c5dc7daecd0e3eb665dbf7129397e89e0f71dfe56b7cb8f",
+    "ffmpeg": "c54463dfcb1955292c5dc7daecd0e3eb665dbf7129397e89e0f71dfe56b7cb8f"
+  },
+  "alac-s32-stereo-48000.m4a": {
+    "frames": 1174,
+    "source": "ee5f66abc15281f1bee98b14fd0e227f1a8e18a5dcf5b994d7e410b07203cfbd",
+    "ffmpeg": "ee5f66abc15281f1bee98b14fd0e227f1a8e18a5dcf5b994d7e410b07203cfbd"
+  },
+  "alac-s32-mono-44100.m4a": {
+    "frames": 1174,
+    "source": "cc635b74fe07c871befb9520b5582f134476f9bd55ce4661d507384bfa90dad1",
+    "ffmpeg": "cc635b74fe07c871befb9520b5582f134476f9bd55ce4661d507384bfa90dad1"
+  }
+}

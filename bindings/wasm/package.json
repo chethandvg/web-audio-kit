@@ -17,6 +17,8 @@
     "./host.js": "./js/host.js",
     "./rig.js": "./js/rig.js",
     "./decode.js": "./js/decode.js",
+    "./mp4.js": "./js/mp4.js",
+    "./alac.js": "./js/alac.js",
     "./device.js": "./js/device.js",
     "./table.js": "./js/table.js",
     "./processor.js": "./js/processor.js",

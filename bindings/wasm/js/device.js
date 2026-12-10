@@ -51,7 +51,7 @@ export const SETTINGS = Object.freeze({
     outputOffsetMs: 0,
     offsetRangeMs: Object.freeze([-500, 1000]),
     readingsPerSecond: 60,
-    ownReaders: Object.freeze(['aiff']),
+    ownReaders: Object.freeze(['aiff', 'alac']),
     memoryGB: Infinity,
   }),
   small: Object.freeze({
@@ -67,7 +67,7 @@ export const SETTINGS = Object.freeze({
     outputOffsetMs: 0,
     offsetRangeMs: Object.freeze([-500, 1000]),
     readingsPerSecond: 30,
-    ownReaders: Object.freeze(['aiff']),
+    ownReaders: Object.freeze(['aiff', 'alac']),
     memoryGB: 4,
   }),
 });
@@ -98,6 +98,15 @@ export function settings(override = {}, { nav = globalThis.navigator, store = st
   const stored = Number(store?.getItem(OFFSET_KEY) ?? NaN);
   return { ...row, ...(Number.isFinite(stored) ? { outputOffsetMs: stored } : {}), ...override };
 }
+
+/**
+ * The samples a deck keeps of a track: its frames times its channels, at most two (Engine.load keeps
+ * two), at the track's own rate. A deck holds engineLimits' `trackSamples` of them; our own readers'
+ * limit (decodeFile's `maxSamples`) is counted so too.
+ * @param {number} frames
+ * @param {number} channels
+ */
+export const samplesOf = (frames, channels) => frames * Math.min(2, channels);
 
 /**
  * The engine limits for a row of settings at `sampleRate`.

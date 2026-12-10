@@ -10,13 +10,25 @@
 // and the test track). Serves the repository on port 8871 and stops it at the end.
 // Playwright's headless Chromium mutes the sound, and the page sets the output
 // block off (?mute), so nothing is heard.
+// For the speed of our Apple Lossless reader it makes pkg/media/long-alac.m4a,
+// the test track ten times over (5 minutes, 44.1 kHz, 16-bit stereo), with ffmpeg;
+// without ffmpeg that step is left out and says so.
 import { chromium, firefox, webkit } from 'playwright';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { serve } from '../../tools/serve.mjs';
 
 const PORT = 8871;
 const at = (p) => fileURLToPath(new URL(`../../${p}`, import.meta.url));
+const LONG_ALAC = 'pkg/media/long-alac.m4a';
+if (!existsSync(at(LONG_ALAC))) {
+  try {
+    execFileSync('ffmpeg', ['-v', 'error', '-y', '-stream_loop', '9', '-i', at('pkg/media/test-track.wav'), '-ar', '44100', '-ac', '2', '-sample_fmt', 's16p', '-c:a', 'alac', at(LONG_ALAC)]);
+  } catch (err) {
+    console.log(`NOTE  no ${LONG_ALAC} (ffmpeg: ${String(err.message).split('\n')[0]}); the ALAC speed step is left out`);
+  }
+}
 const ENGINES = { chromium: [chromium, { channel: 'chromium' }], firefox: [firefox, {}], webkit: [webkit, {}] };
 const asked = process.argv.slice(2).filter((n) => n in ENGINES);
 const wanted = asked.length ? asked : ['chromium', 'firefox'];
@@ -50,10 +62,13 @@ try {
     page.on('console', (m) => { if (m.type() === 'error') r.errors.push(m.text()); });
     const step = async (key, expression, timeout = 120000) => {
       const t0 = Date.now();
+      let timer;
       try {
-        r.steps[key] = await Promise.race([page.evaluate(expression), new Promise((_, reject) => setTimeout(() => reject(new Error(`timed out after ${timeout} ms`)), timeout))]);
+        r.steps[key] = await Promise.race([page.evaluate(expression), new Promise((_, reject) => (timer = setTimeout(() => reject(new Error(`timed out after ${timeout} ms`)), timeout)))]);
       } catch (err) {
         r.steps[key] = { error: String(err.message).split('\n')[0] };
+      } finally {
+        clearTimeout(timer); // a waiting timer would keep the run open after its last check
       }
       console.log(`  ${key} (${((Date.now() - t0) / 1000).toFixed(1)} s)`);
       return r.steps[key];
@@ -71,6 +86,8 @@ try {
         await step('deck', 'wak.deck("../pkg/media/test-track.wav")');
         await step('longLoad', 'wak.longLoad("../pkg/media/test-track.wav")');
         await step('aiff', 'wak.aiff()');
+        await step('alac', 'wak.alac()');
+        if (existsSync(at(LONG_ALAC))) await step('alacSpeed', `wak.alacSpeed("../${LONG_ALAC}")`, 300000);
         await step('suspend', 'wak.suspend()');
         await step('offlineRig', 'wak.offline("two-deck")', 300000);
         await step('offlineClicks', 'wak.offline("no-click")', 300000);
@@ -108,6 +125,12 @@ function judge(name, r) {
   check(`${name}: the deck moves at its rate, forwards and backwards`, ok(s.deck) && s.deck.speeds.every((x) => Math.abs(x.measured - x.rate) < 1e-9), s.deck?.speeds);
   check(`${name}: a 5-minute track loads while playing, page busy, no late block`, ok(s.longLoad) && s.longLoad.ack.ok && s.longLoad.stats.late === 0, s.longLoad && { seconds: s.longLoad.seconds, ms: Math.round(s.longLoad.ack.ms), chunks: s.longLoad.ack.chunks, late: s.longLoad.stats.late, maxGapMs: s.longLoad.stats.maxGapMs });
   check(`${name}: AIFF read by our reader where the browser cannot, every sample exact`, ok(s.aiff) && s.aiff.every((a) => a.frames === 1500 && a.wrong === 0 && (a.via === 'browser' || a.sampleRate === a.rate)), s.aiff);
+  check(`${name}: the browser's decoder refuses every ALAC file; our reader reads it, every sample exact`, ok(s.alac) && s.alac.every((a) => a.browser.startsWith('refused') && a.via === 'alac reader' && a.frames === a.want && a.wrong === 0 && a.sampleRate === a.rate), s.alac);
+  if (s.alacSpeed) {
+    const a = s.alacSpeed;
+    // On the page the whole decode blocks it; through decodeFile it runs in a worker and the page keeps running.
+    check(`${name}: a 5-minute ALAC track decodes in a worker, the page never blocked 300 ms`, ok(a) && a.via === 'alac reader' && a.same && a.longestPauseMs < 300, a);
+  }
   check(`${name}: a suspended context asks for a tap and starts again`, ok(s.suspend) && s.suspend.asked && s.suspend.resumed, s.suspend);
   for (const key of ['offlineRig', 'offlineClicks']) {
     const o = s[key];

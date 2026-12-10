@@ -10,13 +10,15 @@ npm install @chethandvg/web-audio-kit
 |---|---|
 | `js/host.js` | `compileEngine` (on the page), `Engine.create` (hands the module to the audio thread), `send` and `set` (messages), `load` (a decoded track in paced 16-bit chunks), `reading` (the latest readings), `stats`, `bench` |
 | `js/rig.js` | `Rig`: the page's copy of the rig; `add`, `insert`, `remove`, `switch`, `set`, `connect`, in the order that makes no click |
-| `js/decode.js` | `decodeFile`: the browser's decoder first, our own AIFF reader if it cannot read an AIFF file; `readAiff`, `isAiff` |
+| `js/decode.js` | `decodeFile`: the browser's decoder first, our own readers if it cannot read an AIFF file or an MP4 file of Apple Lossless sound (that one in a module Worker, `js/alac-worker.js`); `readAiff`, `isAiff`; `formatOf`, which names what is inside a file for messages |
+| `js/mp4.js` | a small MP4 reader: `soundTrack` (the first sound track's sample entry), `isMp4`, `isAlac`, `readAlac` (floats), `readAlacIntegers` (the samples as whole numbers) |
+| `js/alac.js` | `AlacDecoder`: a port of Apple's ALAC decoder (Apache-2.0; Apple's notice is in the file and in NOTICE) |
 | `js/device.js` | the sound part of the device module: `SETTINGS` (the one settings table), `settings`, `engineLimits`, `startFromTap`, `askPlayback`, `watchSound`, `outputDelay`, `setOutputOffset`, `capabilities` |
 | `js/processor.js` | the AudioWorkletProcessor (loaded by `Engine.create`) |
 | `js/table.js` | the kinds of block and the controls, generated from the Rust crate |
 | `schema/` | JSON Schemas of a message and of a script |
 
-See the repository's README for the message format and an example. The engine's module and the processor are found next to `js/host.js` (`ENGINE_URL`, `PROCESSOR_URL`); a bundler must copy `pkg/web-audio-kit.wasm` and `js/processor.js` as files.
+See the repository's README for the message format and an example. The engine's module and the processor are found next to `js/host.js` (`ENGINE_URL`, `PROCESSOR_URL`); a bundler must copy `pkg/web-audio-kit.wasm` and `js/processor.js` as files. The ALAC worker is started with `new Worker(new URL('./alac-worker.js', import.meta.url), { type: 'module' })`, which Vite and other bundlers turn into a file of its own.
 
 ## Building and testing from source
 
@@ -25,7 +27,7 @@ In `bindings/wasm` of a clone:
 ```bash
 npm install
 node tools/build.mjs --answers   # pkg/web-audio-kit.wasm, the native answers and the test track
-npm test                         # Node tests (the module, the tables, the AIFF reader, the Rig, the device module)
+npm test                         # Node tests (the module, the tables, the AIFF and ALAC readers, formatOf, the Rig, the device module)
 npm run typecheck                # tsc on the typed comments
 npm run test:browser             # Playwright in Chromium and Firefox; serves on port 8871
 ```

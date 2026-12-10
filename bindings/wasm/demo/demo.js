@@ -4,9 +4,10 @@
 // The engine test page: a tone and a deck through a crossfader to the output,
 // with a split and a limiter that can be added, removed and switched off while
 // it plays. `window.wak` holds the hooks the browser tests call (tests/browser/run.mjs).
-import { DEFAULT_LIMITS, Engine, KINDS, Rig, capabilities, compileEngine, decodeFile, engineLimits, outputDelay, setOutputOffset, settings, startFromTap, watchSound, askPlayback } from '../js/index.js';
+import { DEFAULT_LIMITS, Engine, KINDS, Rig, capabilities, compileEngine, decodeFile, engineLimits, outputDelay, readAlac, setOutputOffset, settings, startFromTap, watchSound, askPlayback } from '../js/index.js';
 import { clicks } from '../tests/measure.mjs';
 import { FIXTURES, FRAMES, sample } from '../tests/fixtures/samples.mjs';
+import { ALAC_FIXTURES, sourcePcm } from '../tests/fixtures/alac-source.mjs';
 
 const $ = (/** @type {string} */ id) => /** @type {HTMLElement} */ (document.getElementById(id));
 const sleep = (/** @type {number} */ ms) => new Promise((r) => setTimeout(r, ms));
@@ -276,6 +277,57 @@ wak.aiff = async () => {
     out.push({ file, via: d.via, sampleRate: d.sampleRate, rate, frames: d.channels[0].length, channels: d.channels.length, wrong });
   }
   return out;
+};
+
+/** Each Apple Lossless test file: whether the browser's own decoder reads it, then the decoder helper, every sample. */
+wak.alac = async () => {
+  const out = [];
+  for (const f of ALAC_FIXTURES) {
+    const bytes = await (await fetch(`../tests/fixtures/${f.file}`)).arrayBuffer();
+    let browser = 'read';
+    await ctx.decodeAudioData(bytes.slice(0)).catch((/** @type {Error} */ err) => (browser = `refused (${err.name})`));
+    const d = await decodeFile(ctx, bytes);
+    const want = sourcePcm(f.plan, f.channels, f.bits);
+    const scale = 2 ** (f.bits - 1);
+    let wrong = 0;
+    d.channels.forEach((ch, c) => ch.forEach((x, i) => (wrong += Number(x !== Math.fround(want[i * f.channels + c] / scale)))));
+    out.push({ file: f.file, browser, via: d.via, sampleRate: d.sampleRate, rate: f.rate, frames: d.channels[0].length, want: want.length / f.channels, wrong });
+  }
+  return out;
+};
+
+/**
+ * Decodes a 5-minute ALAC file twice on the page (the whole decode blocks it; the first run
+ * includes compiling), then through decodeFile, which reads it in a worker, while a timer measures
+ * the longest pause of the page.
+ * @param {string} url
+ */
+wak.alacSpeed = async (url) => {
+  const bytes = await (await fetch(url)).arrayBuffer();
+  const pageMs = [];
+  let onPage;
+  for (let run = 0; run < 2; run++) {
+    const t = performance.now();
+    onPage = readAlac(bytes);
+    pageMs.push(Math.round(performance.now() - t));
+  }
+  let longest = 0;
+  let last = performance.now();
+  let ticking = true;
+  const tick = () => {
+    const now = performance.now();
+    longest = Math.max(longest, now - last);
+    last = now;
+    if (ticking) setTimeout(tick, 0);
+  };
+  tick();
+  const t = performance.now();
+  const d = await decodeFile(ctx, bytes);
+  const workerMs = Math.round(performance.now() - t);
+  ticking = false;
+  const a = /** @type {NonNullable<typeof onPage>} */ (onPage);
+  const same = d.channels.length === a.channels.length && d.channels.every((ch, c) => ch.length === a.channels[c].length && ch.every((x, i) => x === a.channels[c][i]));
+  return { seconds: Math.round(a.channels[0].length / a.sampleRate), mb: Math.round(bytes.byteLength / 1e5) / 10, via: d.via, pageMs, workerMs, longestPauseMs: Math.round(longest), same };
 };
 
 /** Suspends the context and checks that the device module asks for a tap, then starts again. */
