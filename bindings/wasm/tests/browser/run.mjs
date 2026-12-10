@@ -1,0 +1,126 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: 2026 Chethan Dandebala Venkatarama
+//
+// Runs the engine test page in each browser engine Playwright has, checks the
+// results and writes pkg/results/browser.json.
+// Usage: node tests/browser/run.mjs [chromium] [firefox] [webkit]   (default: chromium firefox)
+// Playwright's WebKit for Windows has no AudioContext (M0 Trial B found the
+// same), so a WebKit run here only records that, as a note, not a result.
+// Needs `node tools/build.mjs --answers` first (the engine, the native answers
+// and the test track). Serves the repository on port 8871 and stops it at the end.
+// Playwright's headless Chromium mutes the sound, and the page sets the output
+// block off (?mute), so nothing is heard.
+import { chromium, firefox, webkit } from 'playwright';
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { serve } from '../../tools/serve.mjs';
+
+const PORT = 8871;
+const at = (p) => fileURLToPath(new URL(`../../${p}`, import.meta.url));
+const ENGINES = { chromium: [chromium, { channel: 'chromium' }], firefox: [firefox, {}], webkit: [webkit, {}] };
+const asked = process.argv.slice(2).filter((n) => n in ENGINES);
+const wanted = asked.length ? asked : ['chromium', 'firefox'];
+const results = { when: new Date().toISOString(), checks: [], notes: [], engines: {} };
+
+function check(name, pass, detail) {
+  results.checks.push({ name, pass: Boolean(pass), detail });
+  console.log(`${pass ? 'PASS' : 'FAIL'}  ${name}${detail === undefined ? '' : `  ${JSON.stringify(detail)}`}`);
+}
+
+const server = await serve(PORT);
+const base = `http://127.0.0.1:${PORT}/bindings/wasm/`;
+const head = await fetch(`${base}demo/`);
+check('the server sends no isolation headers', !head.headers.has('cross-origin-opener-policy') && !head.headers.has('cross-origin-embedder-policy'));
+
+try {
+  for (const [name, [type, launchOptions]] of Object.entries(ENGINES)) {
+    if (!wanted.includes(name)) continue;
+    const r = (results.engines[name] = { steps: {}, errors: [] });
+    let browser;
+    try {
+      browser = await type.launch(launchOptions);
+    } catch (err) {
+      check(`${name}: launches`, false, String(err.message).split('\n')[0]);
+      continue;
+    }
+    r.version = browser.version();
+    console.log(`\n${name} ${r.version}`);
+    const page = await browser.newPage();
+    page.on('pageerror', (e) => r.errors.push(String(e)));
+    page.on('console', (m) => { if (m.type() === 'error') r.errors.push(m.text()); });
+    const step = async (key, expression, timeout = 120000) => {
+      const t0 = Date.now();
+      try {
+        r.steps[key] = await Promise.race([page.evaluate(expression), new Promise((_, reject) => setTimeout(() => reject(new Error(`timed out after ${timeout} ms`)), timeout))]);
+      } catch (err) {
+        r.steps[key] = { error: String(err.message).split('\n')[0] };
+      }
+      console.log(`  ${key} (${((Date.now() - t0) / 1000).toFixed(1)} s)`);
+      return r.steps[key];
+    };
+    try {
+      await page.goto(`${base}demo/?mute`);
+      await page.click('#start');
+      await page.waitForFunction(() => window.wak?.ready || window.wak?.failed, null, { timeout: 30000 });
+      const info = await step('info', 'wak.failed ? { error: wak.failed } : wak.info()');
+      if (!info.error) {
+        await step('toneBands', 'wak.toneBands([100, 1000, 8000])');
+        await step('readings', 'wak.readingsRate(3000)');
+        await step('quiet', 'wak.quiet(4000)');
+        await step('live', 'wak.live()');
+        await step('deck', 'wak.deck("../pkg/media/test-track.wav")');
+        await step('longLoad', 'wak.longLoad("../pkg/media/test-track.wav")');
+        await step('aiff', 'wak.aiff()');
+        await step('suspend', 'wak.suspend()');
+        await step('offlineRig', 'wak.offline("two-deck")', 300000);
+        await step('offlineClicks', 'wak.offline("no-click")', 300000);
+        await step('stall', 'wak.stall(40, 3)');
+        await step('bench', 'wak.bench(2000)');
+      }
+    } catch (err) {
+      r.errors.push(String(err.message).split('\n')[0]);
+    }
+    await browser.close();
+    judge(name, r);
+  }
+} finally {
+  server.close();
+}
+
+function judge(name, r) {
+  const s = r.steps;
+  const ok = (v) => v && !v.error;
+  if (name === 'webkit' && /AudioContext/.test(s.info?.error ?? '')) {
+    results.notes.push(`webkit ${r.version}: ${s.info.error}; not testable on Windows`);
+    console.log(`NOTE  webkit: ${s.info.error} (not testable on Windows; not counted)`);
+    return;
+  }
+  check(`${name}: starts`, ok(s.info), s.info?.error);
+  if (!ok(s.info)) return;
+  check(`${name}: not cross-origin isolated, no shared memory used`, s.info.crossOriginIsolated === false, { crossOriginIsolated: s.info.crossOriginIsolated, sharedArrayBuffer: s.info.capabilities.sharedArrayBuffer });
+  check(`${name}: compiled module handed to the audio thread; no TextDecoder there`, s.info.handoff === 'module' && s.info.probe.textDecoder === 'undefined', { handoff: s.info.handoff, textDecoder: s.info.probe.textDecoder });
+  check(`${name}: tone readings name the right band`, ok(s.toneBands) && s.toneBands.every((b, i) => b.loudest === ['low', 'mid', 'high'][i]), s.toneBands);
+  check(`${name}: readings arrive about 60 times a second`, ok(s.readings) && Math.abs(s.readings.perSecond - 60) < 5, s.readings?.perSecond);
+  check(`${name}: no late block while playing`, ok(s.quiet) && s.quiet.late === 0, s.quiet && { late: s.quiet.late, maxLateMs: s.quiet.maxLateMs, maxGapMs: s.quiet.maxGapMs, workMaxMs: s.quiet.workMaxMs });
+  check(`${name}: blocks added, removed and switched off live, nothing refused`, ok(s.live) && s.live.refused === 0 && s.live.rejected === 0 && s.live.splitLevel > 0 && s.live.limiterLevel > 0 && s.live.stats.late === 0 && s.live.present === 6, s.live && { refused: s.live.refused, rejected: s.live.rejected, splitLevel: s.live.splitLevel, limiterLevel: s.live.limiterLevel, late: s.live.stats.late, present: s.live.present });
+  check(`${name}: a removal and an add on the same blocks sent at once land in that order`, ok(s.live) && s.live.swapLevel < 1e-6, s.live && { swapLevel: s.live.swapLevel });
+  check(`${name}: a decoded track loads in paced chunks while the tone plays`, ok(s.deck) && s.deck.ack.ok && s.deck.via === 'browser' && s.deck.loadStats.late === 0, s.deck && { ack: s.deck.ack, decodeMs: Math.round(s.deck.decodeMs), late: s.deck.loadStats.late, maxGapMs: s.deck.loadStats.maxGapMs });
+  check(`${name}: the deck moves at its rate, forwards and backwards`, ok(s.deck) && s.deck.speeds.every((x) => Math.abs(x.measured - x.rate) < 1e-9), s.deck?.speeds);
+  check(`${name}: a 5-minute track loads while playing, page busy, no late block`, ok(s.longLoad) && s.longLoad.ack.ok && s.longLoad.stats.late === 0, s.longLoad && { seconds: s.longLoad.seconds, ms: Math.round(s.longLoad.ack.ms), chunks: s.longLoad.ack.chunks, late: s.longLoad.stats.late, maxGapMs: s.longLoad.stats.maxGapMs });
+  check(`${name}: AIFF read by our reader where the browser cannot, every sample exact`, ok(s.aiff) && s.aiff.every((a) => a.frames === 1500 && a.wrong === 0 && (a.via === 'browser' || a.sampleRate === a.rate)), s.aiff);
+  check(`${name}: a suspended context asks for a tap and starts again`, ok(s.suspend) && s.suspend.asked && s.suspend.resumed, s.suspend);
+  for (const key of ['offlineRig', 'offlineClicks']) {
+    const o = s[key];
+    check(`${name}: ${key === 'offlineRig' ? 'two-deck' : 'no-click'} script in OfflineAudioContext equals the native render within 1e-6`, ok(o) && o.answerSamples === o.samples && o.maxAbs <= 1e-6 && o.refused === 0, o && { maxAbs: o.maxAbs, differ: o.differ, samples: o.samples, refused: o.refused });
+    check(`${name}: ${key === 'offlineRig' ? 'two-deck' : 'no-click'} script: no click at any message`, ok(o) && o.clicks.over === 0, o?.clicks);
+  }
+  check(`${name}: the watch sees 3 injected 40 ms stalls`, ok(s.stall) && s.stall.late >= 3, s.stall && { late: s.stall.late, maxLateMs: s.stall.maxLateMs });
+  check(`${name}: one full two-deck block fits the 2.67 ms budget on the audio thread`, ok(s.bench) && s.bench.worklet.usPerBlock < s.bench.budgetUs, s.bench);
+  check(`${name}: no page errors`, r.errors.length === 0, r.errors.slice(0, 5));
+}
+
+mkdirSync(at('pkg/results'), { recursive: true });
+writeFileSync(at('pkg/results/browser.json'), JSON.stringify(results, null, 2));
+const failed = results.checks.filter((c) => !c.pass).length;
+console.log(`\n${results.checks.length - failed} passed, ${failed} failed. Written to pkg/results/browser.json`);
+process.exitCode = failed ? 1 : 0;

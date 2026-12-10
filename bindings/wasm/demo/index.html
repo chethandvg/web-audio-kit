@@ -1,0 +1,61 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<!-- SPDX-FileCopyrightText: 2026 Chethan Dandebala Venkatarama -->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Web Audio kit: engine test page</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="./demo.css">
+</head>
+<body>
+  <main>
+    <h1>Web Audio kit <span>engine test page</span></h1>
+    <p>Our engine on the browser's audio thread. Nothing leaves your device. Start, then add, remove and switch off blocks while the tone plays: none of it should click.</p>
+    <p><button id="start" type="button">Start sound</button> <span id="status" role="status" aria-live="polite">Not started.</span></p>
+    <p><button id="again" type="button" hidden>Start again</button></p>
+
+    <section aria-labelledby="blocks-h">
+      <h2 id="blocks-h">Blocks</h2>
+      <div class="row">
+        <span class="name">Tone</span>
+        <button type="button" data-act="tone-on" aria-pressed="true">On</button>
+        <label>Pitch <input id="freq" type="range" min="80" max="2000" step="1" value="440"></label>
+      </div>
+      <div class="row">
+        <span class="name">Split after the tone</span>
+        <button type="button" data-act="split-add">Add</button>
+        <button type="button" data-act="split-on" aria-pressed="false" disabled>On</button>
+        <button type="button" data-act="split-kill" aria-pressed="false" disabled>Kill low</button>
+      </div>
+      <div class="row">
+        <span class="name">Limiter before the output</span>
+        <button type="button" data-act="limiter-add">Add</button>
+        <button type="button" data-act="limiter-on" aria-pressed="false" disabled>On</button>
+      </div>
+      <div class="row">
+        <span class="name">Deck</span>
+        <label>Track <input id="file" type="file" accept="audio/*,video/*,.aif,.aiff,.aifc"></label>
+        <button type="button" data-act="deck-play" aria-pressed="false" disabled>Play</button>
+        <label>Rate <input id="rate" type="range" min="-2" max="2" step="0.01" value="1"></label>
+      </div>
+      <div class="row">
+        <label>Crossfader (tone to deck) <input id="x" type="range" min="0" max="1" step="0.01" value="0"></label>
+      </div>
+    </section>
+
+    <section aria-labelledby="meters-h">
+      <h2 id="meters-h">Readings</h2>
+      <div id="meters"></div>
+    </section>
+
+    <section aria-labelledby="device-h">
+      <h2 id="device-h">This device</h2>
+      <dl id="device"></dl>
+      <p><label>Output offset (ms) <input id="offset" type="number" step="1" value="0"></label></p>
+    </section>
+  </main>
+  <script type="module" src="./demo.js"></script>
+</body>
+</html>

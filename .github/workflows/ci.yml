@@ -1,0 +1,26 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  # release.yml calls this workflow before it uploads anything.
+  workflow_call:
+    inputs:
+      full:
+        description: As a release needs it (kept for release.yml; no job here uses it yet).
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+# The WebAssembly build, its Node tests and the npm package are not here yet: the shared
+# wasm-ci.yml and package-build.yml expect wasm-bindgen pinned in bindings/wasm/Cargo.toml and a
+# Python package in bindings/python, and this engine has neither (plain exports for the audio
+# thread; no Python package in 0.1). Until the shared workflows take such a repository, they run
+# locally with `bash check.sh`.
+jobs:
+  rust:
+    uses: chethandvg/.github/.github/workflows/rust-ci.yml@v1

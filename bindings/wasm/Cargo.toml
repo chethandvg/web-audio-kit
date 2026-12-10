@@ -1,0 +1,23 @@
+[package]
+name = "web-audio-kit-wasm"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+# Plain exports of numbers and arrays only: no wasm-bindgen glue, which needs a text decoder
+# that the browser's audio thread does not have (measured in M0 Trial B).
+[dependencies]
+web_audio_kit = { package = "web-audio-kit", path = "../.." }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+
+# A separate workspace, so the core crate's `cargo test` never builds WebAssembly.
+[workspace]

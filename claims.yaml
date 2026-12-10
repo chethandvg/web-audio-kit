@@ -1,0 +1,58 @@
+# Claims ledger for web-audio-kit (schema evidence-kernel/claims@1, https://github.com/chethandvg/evidence-kernel).
+# Levels: P proved in Lean · V verified numerics · T tested · R referenced (DOI/PMID) · M model assumption.
+schema: evidence-kernel/claims@1
+repo: web-audio-kit
+prefix: webaudio
+claims:
+  - id: webaudio:REALTIME
+    version: 1.0.0
+    level: T
+    statement: "Rendering, messages and readings request no memory: an allocation counter saw 0 allocations over 3000 blocks of 128 frames of the full two-deck rig at 48 kHz, with deck rate changes, crossfader moves, seeks, a limiter switched off and on, and a tone and a split added, wired in, switched off, wired round and removed again and again, and readings taken every sixth block. Loading a track into room set up beforehand requests no memory (two loads of 57 421 stereo frames); without room, each chunk of at most 32 768 samples requests at most one piece of 64 KB."
+    tests: [tests/realtime.rs]
+  - id: webaudio:NO-CLICK
+    version: 1.0.0
+    level: T
+    statement: "Adding, removing and switching off blocks while a tone plays makes no click: around every message of the no-click script (a 440 Hz tone at level 0.5 through a gain, at 48 kHz, each change 30 frames after a multiple of 12 000 so that the tones are not at a zero crossing: a split added, a band killed, the split switched off and on, a limiter added and removed, the split removed, the tone switched off and on, the gain changed and switched off, a crossfader added and moved; then, with a second tone of 1 kHz sounding, a crossfader and a two-way gain each added on both tones where the output heard only the first, the crossfader moved and removed with the output taking both its inputs; the tone removed; then the tone brought back, the two-way gain removed with the output taking both its inputs, one on each port, and a crossfader added between those two where the output summed them, read on one port of the output with the other cleared in the same frame, and removed again), the largest jump between neighbouring samples, measured from 64 frames before the message, is at most the sound's own largest step plus 2·peak/240, the most a straight 5 ms crossfade can add (measured: at most 1.029 times the sound's own step); over 72 events at random times with random tones from 80 Hz to 4 kHz and levels from 0.1 to 1, at most 1.259 times. The same measure finds a hard cut 8.6 times the tone's step, the script's two-input blocks added without start, so that they begin from both inputs, 7.0 and 3.2 times its bound, and the crossfader read on both ports of the output, which sounds both tones twice at once, 4.5 times. A block added where its readers heard one of its inputs, both (one reader that sums its inputs, one on each port), or nothing, starts from exactly that. A block with a delay line (the limiter) holds off for its look-ahead before it fades in, so that the delayed sound does not start with a jump."
+    tests: [tests/no_click.rs, tests/scripts/no-click.json, bindings/wasm/tests/rig.test.mjs]
+    notes: "The bound: with a gain g gliding by 1/240 per frame between the block's sound w and what it gives when off d, the step of g·w + (1 − g)·d is at most the larger step of w and d plus |w − d|/240 ≤ 2·peak/240. Removal waits for the block to be fully off and unread (the engine refuses it otherwise); the host's Rig sends that order, and the start of an added block. The Rig's batches were also run through the WebAssembly build in Node with the same measure, as one continuous render measured across each step's frame: 24 steps, among them a crossfader and a two-way gain added on two sounding tones (440 Hz and 1 kHz at level 0.4) where the output heard one of them, or summed both on its two ports, and removed again, a gain given both ports of the output where one heard the tone and the other nothing (it takes the gain once), and operations sent at once on the same blocks (a split removed and a gain put in its place; that gain removed and added again as the same block), at most 1.030 times the sound's own step and 0.92 of the bound; there a hard cut and the crossfader added without start measured 12.7 and 12.4 times the bound. A crossfader cannot be given both ports: it weighs its inputs, so the Rig refuses. Operations sent at once take effect in the order sent, because the host lands a relative batch no earlier than the messages still queued for its blocks: nothing was refused, and the engine read what the Rig's copy says (silencing the gain put in place silenced the output, in Node and in Chromium and Firefox)."
+  - id: webaudio:BLOCK-SIZE
+    version: 1.0.0
+    level: T
+    statement: "Messages land on their exact frame and the sound does not depend on the block size: rendered in blocks of 128 frames and in random blocks of 1 to 128 frames, 60 runs of 300 random messages each (2 880 000 samples) were the same bit for bit, the two-deck script in 26 samples by at most 3.0e-8 and the no-click script in none. Every difference is a deck's: it counts its read positions from the start of each piece it renders, so a different cut can change the last bit of a sample; without decks the output is the same bit for bit."
+    tests: [tests/properties.rs, tests/script.rs]
+  - id: webaudio:ROBUST
+    version: 1.0.0
+    level: T
+    statement: "Random messages never break the engine: in 60 runs of 300 random messages (18 000 queued, of which 8 647 were refused when applied: adding a block that is there, removing one that is on or read, a loop in the wiring, a start after the frame its block was added in), every output sample was finite and within ±1, and the render order always put each present block after the blocks it reads. Messages with an unknown block or control, a control the block's kind does not have, or a value out of range are refused by the queue."
+    tests: [tests/properties.rs]
+  - id: webaudio:DECK-POSITION
+    version: 1.0.0
+    level: T
+    statement: "A deck keeps mixing-core's exact place: after 40 random runs of up to seven rates from −4 to 4, for up to 20 000 frames each, rendered in random block sizes, the deck's position equals mixing_core::position_after for the same rates and frames bit for bit."
+    tests: [tests/properties.rs]
+  - id: webaudio:DECK-SOUND
+    version: 1.0.0
+    level: T
+    statement: "A deck plays what mixing-core plays: for a stereo and a mono track (the mono one on both channels), with linear and with cubic interpolation, from random positions at random rates from −3 to 3, the output after the deck's 5 ms fade-in equals mixing_core::play on the same 16-bit track held in one array, within 1e-6 (largest difference measured 3.0e-8, one step of a 32-bit float near 0.25), although the deck keeps its track in 64 KB pieces."
+    tests: [tests/properties.rs]
+  - id: webaudio:SCRIPT-BROWSER
+    version: 1.0.0
+    level: T
+    statement: "A script (a setup plus a list of messages) renders the same natively and in the browser: the two-deck script (384 000 frames: two decks, one at 44.1 kHz, through splits, channel faders, the crossfader, a master gain and the limiter, with 19 changes) and the no-click script (324 000 frames) rendered in an OfflineAudioContext equal the native render within 1e-6; measured on 10 Dec 2026: equal bit for bit in Chromium 159 and Firefox 159, nothing refused."
+    tests: [bindings/wasm/tests/browser/run.mjs, tests/scripts/two-deck.json, tests/scripts/no-click.json, examples/render.rs]
+    notes: "Checked locally with Playwright 1.65.2 (`bash check.sh`); the shared CI does not run browsers. Playwright's WebKit for Windows has no AudioContext, so no WebKit result exists."
+  - id: webaudio:READINGS
+    version: 1.0.0
+    level: T
+    statement: "Readings name the right band and the deck's place: a tone of level 0.5 at 80 Hz, 1 kHz and 9 kHz reads loudest in the low, mid and high band, more than 10 times any other band, within 0.03 of its RMS of 0.354; a deck's reading is its exact position. In Chromium 159 and Firefox 159 the readings arrived 59.9 to 60.2 times a second (seven runs on 10 Dec 2026), and a deck at rates 1.08, −1 and 0.92 moved by that rate per frame, within 1e-9, from two readings 1 s apart."
+    tests: [tests/script.rs, bindings/wasm/tests/browser/run.mjs]
+  - id: webaudio:QUANTIZE
+    version: 1.0.0
+    level: T
+    statement: "The page converts a track to 16 bits exactly as the engine does: for 340 016 values (every half step from just below −1 to just above 1, special values and 200 000 pseudo-random floats) the page's quantize equals the engine's eng_quantize."
+    tests: [bindings/wasm/tests/engine.test.mjs]
+  - id: webaudio:AIFF-READ
+    version: 1.0.0
+    level: T
+    statement: "Our AIFF reader returns every sample exactly from files that ffmpeg 8.0.1 wrote: 16-bit big-endian stereo AIFF at 44.1 kHz, 24-bit big-endian mono AIFF at 48 kHz and 16-bit little-endian ('sowt') AIFF-C at 22.05 kHz, 1500 frames each; it refuses compressed AIFF-C. In Chromium 159 and Firefox 159 the browser's decoder refused all three, so the decoder helper read them with our reader, every sample exact."
+    tests: [bindings/wasm/tests/aiff.test.mjs, bindings/wasm/tests/browser/run.mjs]

@@ -1,0 +1,45 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/chethandvg/web-audio-kit/schema/script.schema.json",
+  "title": "Web Audio kit script",
+  "description": "A setup plus a list of messages, rendered the same way natively and in the browser and compared. Generated from src/describe.rs.",
+  "type": "object",
+  "required": ["sampleRate", "frames", "messages"],
+  "additionalProperties": false,
+  "properties": {
+    "$schema": { "type": "string" },
+    "description": { "type": "string" },
+    "sampleRate": { "type": "integer", "minimum": 8000, "maximum": 384000 },
+    "frames": { "type": "integer", "minimum": 1, "description": "Frames to render." },
+    "limits": {
+      "type": "object",
+      "description": "How many blocks of each kind; left out, the engine's defaults. At most 64 blocks in all.",
+      "additionalProperties": false,
+      "properties": {
+        "decks": { "type": "integer", "minimum": 0, "description": "decks" },
+        "tones": { "type": "integer", "minimum": 0, "description": "tones" },
+        "gains": { "type": "integer", "minimum": 0, "description": "gains" },
+        "splits": { "type": "integer", "minimum": 0, "description": "splits" },
+        "crossfaders": { "type": "integer", "minimum": 0, "description": "crossfaders" },
+        "limiters": { "type": "integer", "minimum": 0, "description": "limiters" },
+        "trackSamples": { "type": "integer", "minimum": 0, "description": "the most 16-bit samples one deck may hold" }
+      }
+    },
+    "tracks": {
+      "type": "array",
+      "description": "Tracks loaded into decks before the first block.",
+      "items": {
+        "type": "object",
+        "required": ["block", "material", "seconds", "sampleRate"],
+        "additionalProperties": false,
+        "properties": {
+          "block": { "type": "integer", "minimum": 1, "maximum": 63 },
+          "material": { "const": "test", "description": "The built-in test material (stereo kick, chord and hat), made by the engine itself on both sides." },
+          "seconds": { "type": "number", "exclusiveMinimum": 0, "maximum": 600 },
+          "sampleRate": { "type": "integer", "minimum": 8000, "maximum": 384000 }
+        }
+      }
+    },
+    "messages": { "type": "array", "maxItems": 1024, "items": { "$ref": "message.schema.json" } }
+  }
+}

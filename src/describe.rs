@@ -1,0 +1,250 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: 2026 Chethan Dandebala Venkatarama
+
+//! The engine's table as the files the page uses: a JavaScript module and the
+//! JSON Schemas of a message and a script. They are generated from
+//! [`Control`] and [`Kind`] (`cargo run --example describe -- --write`) and a
+//! test fails when a checked-in copy is stale, so the page and the engine
+//! always agree.
+
+use crate::{BLOCK, Control, Kind, Limits, MAX_BLOCK_ID, READING_STRIDE, SEG_SAMPLES};
+
+/// Where the generated files live, relative to the repository root.
+pub const FILES: [&str; 3] = [
+    "bindings/wasm/js/table.js",
+    "bindings/wasm/schema/message.schema.json",
+    "bindings/wasm/schema/script.schema.json",
+];
+
+/// The three generated files, in the order of [`FILES`].
+pub fn files() -> [String; 3] {
+    [js_table(), message_schema(), script_schema()]
+}
+
+fn quoted(names: impl Iterator<Item = &'static str>) -> String {
+    names
+        .map(|n| format!("\"{n}\""))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+const LIMIT_KEYS: [(&str, &str); 7] = [
+    ("decks", "decks"),
+    ("tones", "tones"),
+    ("gains", "gains"),
+    ("splits", "splits"),
+    ("crossfaders", "crossfaders"),
+    ("limiters", "limiters"),
+    ("trackSamples", "the most 16-bit samples one deck may hold"),
+];
+
+fn limit_values(l: &Limits) -> [usize; 7] {
+    [
+        l.decks,
+        l.tones,
+        l.gains,
+        l.splits,
+        l.crossfaders,
+        l.limiters,
+        l.track_samples,
+    ]
+}
+
+/// The JavaScript module `bindings/wasm/js/table.js`.
+pub fn js_table() -> String {
+    let kinds: Vec<String> = Kind::ALL
+        .iter()
+        .map(|k| {
+            format!(
+                "  {}: Object.freeze({{ id: {}, source: {}, offIsDry: {}, sums: {}, doc: \"{}\" }}),",
+                k.name(),
+                k.id(),
+                k.is_source(),
+                k.off_is_dry(),
+                k.sums_inputs(),
+                k.doc()
+            )
+        })
+        .collect();
+    let controls: Vec<String> = Control::ALL
+        .iter()
+        .map(|c| {
+            let s = c.spec();
+            format!(
+                "  {}: Object.freeze({{ id: {}, min: {}, max: {}, default: {}, whole: {}, kinds: Object.freeze([{}]), doc: \"{}\" }}),",
+                s.name,
+                c.id(),
+                s.min,
+                s.max,
+                s.default,
+                s.whole,
+                quoted(s.kinds.iter().map(|k| k.name())),
+                s.doc
+            )
+        })
+        .collect();
+    let limits: Vec<String> = LIMIT_KEYS
+        .iter()
+        .zip(limit_values(&Limits::DEFAULT))
+        .map(|((k, _), v)| format!("{k}: {v}"))
+        .collect();
+    format!(
+        "// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: 2026 Chethan Dandebala Venkatarama
+// Generated from src/table.rs by `cargo run --example describe -- --write`. Do not edit.
+
+/**
+ * @typedef {{object}} KindSpec
+ * @property {{number}} id The number the engine uses.
+ * @property {{boolean}} source A source makes sound and has no inputs.
+ * @property {{boolean}} offIsDry Switched off, the block passes its dry input (otherwise it is silent).
+ * @property {{boolean}} sums The block hears the sum of its two inputs (all kinds with inputs but the crossfader).
+ * @property {{string}} doc One line about the kind.
+ */
+
+/**
+ * @typedef {{object}} ControlSpec
+ * @property {{number}} id The number in a message.
+ * @property {{number}} min The smallest value accepted.
+ * @property {{number}} max The largest value accepted.
+ * @property {{number}} default The value a block starts with when it is added.
+ * @property {{boolean}} whole Only whole numbers are accepted.
+ * @property {{readonly string[]}} kinds The kinds of block that have this control.
+ * @property {{string}} doc One line about the control.
+ */
+
+/** The kinds of block, by name. Blocks are laid out in this order after block 0. @type {{Readonly<Record<string, KindSpec>>}} */
+export const KINDS = Object.freeze({{
+{}
+}});
+
+/** The controls, by name. @type {{Readonly<Record<string, ControlSpec>>}} */
+export const CONTROLS = Object.freeze({{
+{}
+}});
+
+/** Frames per render quantum. */
+export const BLOCK = {BLOCK};
+/** The most blocks one engine holds. */
+export const MAX_BLOCKS = {};
+/** 16-bit samples in one loading chunk: one 64 KB piece of track memory. */
+export const CHUNK_SAMPLES = {SEG_SAMPLES};
+/** Numbers per block in a reading: the low, mid and high level, then the play position. */
+export const READING_STRIDE = {READING_STRIDE};
+/** The glide time of every switch and control, in seconds (mixing-core's RAMP_SECONDS). */
+export const GLIDE_SECONDS = {};
+/** The engine's limits for a script that gives none (scripts and tests). A page takes its limits from the device settings table (device.js), never from here. @type {{Readonly<Record<string, number>>}} */
+export const DEFAULT_LIMITS = Object.freeze({{ {} }});
+",
+        kinds.join("\n"),
+        controls.join("\n"),
+        MAX_BLOCK_ID + 1.0,
+        mixing_core::RAMP_SECONDS,
+        limits.join(", ")
+    )
+}
+
+/// The JSON Schema of one message, `bindings/wasm/schema/message.schema.json`.
+pub fn message_schema() -> String {
+    let rules: Vec<String> = Control::ALL
+        .iter()
+        .map(|c| {
+            let s = c.spec();
+            let kind = if s.whole { "integer" } else { "number" };
+            format!(
+                "    {{ \"if\": {{ \"properties\": {{ \"control\": {{ \"const\": \"{}\" }} }} }}, \"then\": {{ \"properties\": {{ \"value\": {{ \"type\": \"{kind}\", \"minimum\": {}, \"maximum\": {} }} }} }} }}",
+                s.name, s.min, s.max
+            )
+        })
+        .collect();
+    let docs: Vec<String> = Control::ALL
+        .iter()
+        .map(|c| format!("{}: {}", c.spec().name, c.spec().doc))
+        .collect();
+    format!(
+        "{{
+  \"$schema\": \"https://json-schema.org/draft/2020-12/schema\",
+  \"$id\": \"https://github.com/chethandvg/web-audio-kit/schema/message.schema.json\",
+  \"title\": \"Web Audio kit message\",
+  \"description\": \"Set this control of this block to this value, at this frame. Generated from src/table.rs.\",
+  \"type\": \"object\",
+  \"required\": [\"block\", \"control\", \"value\"],
+  \"additionalProperties\": false,
+  \"properties\": {{
+    \"frame\": {{ \"type\": \"integer\", \"minimum\": 0, \"description\": \"The engine frame it lands on (frames since the engine started). Left out: the start of the next block. A frame that has passed also means the start of the next block. A host may send a batch with frames counted from the frame it arrives at.\" }},
+    \"block\": {{ \"type\": \"integer\", \"minimum\": 0, \"maximum\": {}, \"description\": \"The block: 0 is the output, then the decks, tones, gains, splits, crossfaders and limiters, as many of each as the limits hold.\" }},
+    \"control\": {{ \"enum\": [{}], \"description\": {} }},
+    \"value\": {{ \"type\": \"number\" }}
+  }},
+  \"allOf\": [
+{}
+  ]
+}}
+",
+        MAX_BLOCK_ID,
+        quoted(Control::ALL.iter().map(|c| c.spec().name)),
+        json_string(&docs.join(" | ")),
+        rules.join(",\n")
+    )
+}
+
+/// The JSON Schema of a script, `bindings/wasm/schema/script.schema.json`.
+pub fn script_schema() -> String {
+    let limits: Vec<String> = LIMIT_KEYS
+        .iter()
+        .map(|(k, doc)| {
+            format!("        \"{k}\": {{ \"type\": \"integer\", \"minimum\": 0, \"description\": \"{doc}\" }}")
+        })
+        .collect();
+    format!(
+        "{{
+  \"$schema\": \"https://json-schema.org/draft/2020-12/schema\",
+  \"$id\": \"https://github.com/chethandvg/web-audio-kit/schema/script.schema.json\",
+  \"title\": \"Web Audio kit script\",
+  \"description\": \"A setup plus a list of messages, rendered the same way natively and in the browser and compared. Generated from src/describe.rs.\",
+  \"type\": \"object\",
+  \"required\": [\"sampleRate\", \"frames\", \"messages\"],
+  \"additionalProperties\": false,
+  \"properties\": {{
+    \"$schema\": {{ \"type\": \"string\" }},
+    \"description\": {{ \"type\": \"string\" }},
+    \"sampleRate\": {{ \"type\": \"integer\", \"minimum\": 8000, \"maximum\": 384000 }},
+    \"frames\": {{ \"type\": \"integer\", \"minimum\": 1, \"description\": \"Frames to render.\" }},
+    \"limits\": {{
+      \"type\": \"object\",
+      \"description\": \"How many blocks of each kind; left out, the engine's defaults. At most {} blocks in all.\",
+      \"additionalProperties\": false,
+      \"properties\": {{
+{}
+      }}
+    }},
+    \"tracks\": {{
+      \"type\": \"array\",
+      \"description\": \"Tracks loaded into decks before the first block.\",
+      \"items\": {{
+        \"type\": \"object\",
+        \"required\": [\"block\", \"material\", \"seconds\", \"sampleRate\"],
+        \"additionalProperties\": false,
+        \"properties\": {{
+          \"block\": {{ \"type\": \"integer\", \"minimum\": 1, \"maximum\": {} }},
+          \"material\": {{ \"const\": \"test\", \"description\": \"The built-in test material (stereo kick, chord and hat), made by the engine itself on both sides.\" }},
+          \"seconds\": {{ \"type\": \"number\", \"exclusiveMinimum\": 0, \"maximum\": 600 }},
+          \"sampleRate\": {{ \"type\": \"integer\", \"minimum\": 8000, \"maximum\": 384000 }}
+        }}
+      }}
+    }},
+    \"messages\": {{ \"type\": \"array\", \"maxItems\": {}, \"items\": {{ \"$ref\": \"message.schema.json\" }} }}
+  }}
+}}
+",
+        MAX_BLOCK_ID + 1.0,
+        limits.join(",\n"),
+        MAX_BLOCK_ID,
+        crate::EVENT_CAP
+    )
+}
+
+/// `s` as a JSON string (the table's text has no control characters).
+fn json_string(s: &str) -> String {
+    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+}

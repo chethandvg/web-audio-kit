@@ -1,0 +1,239 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: 2026 Chethan Dandebala Venkatarama
+
+//! Property tests with seeded random numbers: webaudio:ROBUST (random
+//! messages never break the engine, and the sound does not depend on the block
+//! size), webaudio:DECK-POSITION and webaudio:DECK-SOUND (the deck keeps
+//! mixing-core's exact place and plays what mixing-core's `play` plays).
+
+use signal_core::SplitMix64;
+use web_audio_kit::{Control, Engine, Kind, Limits, Message, TrackInput, test_material, to_pcm};
+
+const SR: u32 = 48_000;
+
+fn small() -> Limits {
+    Limits {
+        decks: 2,
+        tones: 2,
+        gains: 3,
+        splits: 2,
+        crossfaders: 1,
+        limiters: 1,
+        track_samples: 1 << 20,
+    }
+}
+
+/// A random message: mostly valid values for the block's kind, sometimes not.
+fn random_message(rng: &mut SplitMix64, limits: &Limits, frames: u64) -> Message {
+    let blocks = limits.blocks();
+    let block = (rng.next_u64() % blocks as u64) as usize;
+    let kind = limits.kind_of(block).unwrap();
+    let controls: Vec<Control> = Control::ALL
+        .into_iter()
+        .filter(|c| c.applies_to(kind))
+        .collect();
+    let control = controls[(rng.next_u64() % controls.len() as u64) as usize];
+    let s = control.spec();
+    let value = match control {
+        Control::InA | Control::InB => (rng.next_u64() % (blocks as u64 + 1)) as f64 - 1.0,
+        Control::Seek => rng.uniform(0.0, 60_000.0),
+        Control::Present | Control::On | Control::Play => (rng.next_u64() % 4).min(1) as f64,
+        _ if s.whole => (s.min + (rng.next_u64() % (s.max - s.min + 1.0) as u64) as f64).min(s.max),
+        _ => rng.uniform(s.min, s.max),
+    };
+    Message {
+        frame: rng.next_u64() % frames,
+        block,
+        control,
+        value,
+    }
+}
+
+fn engine_with_tracks(limits: Limits, messages: &[Message]) -> Engine {
+    let pcm = to_pcm(&test_material(f64::from(SR), SR as usize));
+    let first = limits.first(Kind::Deck);
+    let tracks: Vec<TrackInput> = (0..limits.decks)
+        .map(|k| TrackInput {
+            block: first + k,
+            pcm: &pcm,
+            channels: 2,
+            sample_rate: [48_000.0, 44_100.0][k % 2],
+        })
+        .collect();
+    Engine::with_script(SR, limits, &tracks, messages).unwrap()
+}
+
+fn render(e: &mut Engine, frames: usize, mut sizes: impl FnMut() -> usize) -> Vec<f32> {
+    let mut out = Vec::with_capacity(2 * frames);
+    while out.len() < 2 * frames {
+        let n = sizes().min(frames - out.len() / 2);
+        e.render(n);
+        for i in 0..n {
+            out.extend([e.out[0][i], e.out[1][i]]);
+        }
+    }
+    out
+}
+
+#[test]
+fn random_messages_never_break_the_engine() {
+    let limits = small();
+    let mut rng = SplitMix64::new(2026);
+    let frames = 24_000;
+    let mut refused = 0;
+    let mut sent = 0;
+    let (mut worst, mut differ, mut compared) = (0.0f32, 0, 0);
+    for run in 0..60 {
+        let msgs: Vec<Message> = (0..300)
+            .map(|_| random_message(&mut rng, &limits, frames as u64))
+            .collect();
+        let mut a = engine_with_tracks(limits, &[]);
+        let mut b = engine_with_tracks(limits, &[]);
+        // The queue holds at most 1024 messages; every message is sent to both engines.
+        let queued: Vec<bool> = msgs.iter().map(|&m| a.send(m)).collect();
+        for (m, q) in msgs.iter().zip(&queued) {
+            assert_eq!(b.send(*m), *q);
+        }
+        sent += queued.iter().filter(|&&q| q).count();
+        let x = render(&mut a, frames, || 128);
+        let y = render(&mut b, frames, || (rng.next_u64() % 128 + 1) as usize);
+        assert!(
+            x.iter().all(|v| v.is_finite() && v.abs() <= 1.0),
+            "run {run}"
+        );
+        assert!(
+            y.iter().all(|v| v.is_finite() && v.abs() <= 1.0),
+            "run {run}"
+        );
+        // The same sound in any block size: bit for bit, except that a deck
+        // counts its read positions from the start of each piece it renders,
+        // so a different cut can change the last bit of a deck's sample.
+        for (p, q) in x.iter().zip(&y) {
+            worst = worst.max((p - q).abs());
+            differ += usize::from(p.to_bits() != q.to_bits());
+        }
+        compared += x.len();
+        assert_eq!(a.refused(), b.refused());
+        refused += a.refused();
+        // The render order puts every present block after the blocks it reads.
+        let order: Vec<usize> = a.order().collect();
+        for (k, &blk) in order.iter().enumerate() {
+            for i in a.inputs(blk).into_iter().flatten() {
+                assert!(
+                    order[..k].contains(&i),
+                    "run {run}: block {blk} before its input {i}"
+                );
+            }
+        }
+        assert_eq!(
+            order.len(),
+            (0..limits.blocks()).filter(|&i| a.is_present(i)).count()
+        );
+    }
+    println!("{sent} messages queued, {refused} refused when applied");
+    println!(
+        "random block sizes against 128: {differ} of {compared} samples differ, by at most {worst:e}"
+    );
+    assert!(worst <= 1e-6);
+    assert!(refused > 0 && (refused as usize) < sent);
+}
+
+#[test]
+fn the_deck_keeps_mixing_cores_exact_place() {
+    let mut rng = SplitMix64::new(5);
+    let limits = small();
+    let deck = limits.first(Kind::Deck);
+    for _ in 0..40 {
+        let m = |frame, control, value| Message {
+            frame,
+            block: deck,
+            control,
+            value,
+        };
+        let mut msgs = vec![m(0, Control::Present, 1.0), m(0, Control::Play, 1.0)];
+        let (mut rates, mut lens) = (vec![1.0], vec![]);
+        let mut at = 0u64;
+        for _ in 0..6 {
+            let len = rng.next_u64() % 20_000 + 1;
+            at += len;
+            lens.push(len);
+            let r = if rng.next_u64() % 3 == 0 {
+                -rng.uniform(0.0, 4.0)
+            } else {
+                rng.uniform(0.0, 4.0)
+            };
+            rates.push(r);
+            msgs.push(m(at, Control::Rate, r));
+        }
+        let tail = rng.next_u64() % 5000 + 1;
+        lens.push(tail);
+        let mut e = engine_with_tracks(limits, &msgs);
+        render(&mut e, (at + tail) as usize, || {
+            (rng.next_u64() % 128 + 1) as usize
+        });
+        let (w, f) = mixing_core::position_after(0.0, &rates, &lens).unwrap();
+        assert_eq!(
+            e.position(deck).unwrap().to_bits(),
+            (w as f64 + f).to_bits(),
+            "{rates:?} {lens:?}"
+        );
+    }
+}
+
+#[test]
+fn the_deck_plays_what_mixing_core_plays() {
+    let mut rng = SplitMix64::new(11);
+    let limits = small();
+    let deck = limits.first(Kind::Deck);
+    let stereo = to_pcm(&test_material(f64::from(SR), SR as usize));
+    let mono: Vec<i16> = stereo.iter().step_by(2).copied().collect();
+    let mut worst = 0.0f64;
+    for (pcm, ch) in [(&stereo, 2), (&mono, 1)] {
+        let track: Vec<f64> = pcm.iter().map(|&v| f64::from(v) / 32768.0).collect();
+        for interp in [0.0, 1.0] {
+            for _ in 0..8 {
+                let start = rng.uniform(1000.0, 40_000.0);
+                let rate = rng.uniform(-3.0, 3.0);
+                let m = |block, control, value| Message {
+                    frame: 0,
+                    block,
+                    control,
+                    value,
+                };
+                let msgs = [
+                    m(deck, Control::Present, 1.0),
+                    m(deck, Control::Seek, start),
+                    m(deck, Control::Rate, rate),
+                    m(deck, Control::Interp, interp),
+                    m(deck, Control::Play, 1.0),
+                    m(0, Control::InA, deck as f64),
+                ];
+                let input = TrackInput {
+                    block: deck,
+                    pcm,
+                    channels: ch,
+                    sample_rate: f64::from(SR),
+                };
+                let mut e = Engine::with_script(SR, limits, &[input], &msgs).unwrap();
+                let frames = 6000;
+                let got = render(&mut e, frames, || (rng.next_u64() % 128 + 1) as usize);
+                let name = if interp == 0.0 { "linear" } else { "cubic" };
+                let want = mixing_core::play(&track, ch, start, rate, frames, name).unwrap();
+                // After the deck's 5 ms fade-in (240 frames), the output is
+                // mixing-core's, as f32; a mono track goes to both channels.
+                for i in 240..frames {
+                    for c in 0..2 {
+                        let (g, w) = (got[2 * i + c], want[ch * i + c.min(ch - 1)]);
+                        let d = (f64::from(g) - w).abs();
+                        worst = worst.max(d);
+                        assert!(
+                            d <= 1e-6,
+                            "{ch} channels, {name}, start {start}, rate {rate}, frame {i}: {g} against {w}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    println!("largest difference from mixing_core::play: {worst:e}");
+}

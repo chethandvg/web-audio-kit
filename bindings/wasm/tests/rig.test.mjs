@@ -1,0 +1,206 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: 2026 Chethan Dandebala Venkatarama
+//
+// The Rig's batches, run through the real engine (the WebAssembly module in
+// Node, driven as the audio thread drives it): nothing is refused and nothing
+// clicks. The steps play as one continuous render, and each is measured from
+// 64 frames before its frame, as tests/no_click.rs does, so a cut on the
+// frame itself is seen; a hard cut and an add without `start` must be flagged.
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { Rig } from '../js/rig.js';
+import { CONTROLS, DEFAULT_LIMITS } from '../js/table.js';
+import { clicks } from './measure.mjs';
+import { instance } from './wasm.mjs';
+
+const STEP = 12800; // frames between steps: not a whole number of cycles of 440 Hz or 1 kHz
+const largestPeak = (/** @type {Float32Array} */ x) => x.reduce((m, v) => Math.max(m, Math.abs(v)), 0);
+
+/** Sends a rig's batches with control ids, as host.js does. */
+function engineFor(e) {
+  return { layout: e.layout, glideFrames: e.glideFrames, send: (batch, o) => e.send(batch.map((m) => ({ ...m, control: CONTROLS[m.control].id })), o) };
+}
+
+/** An engine and its Rig at 48 kHz with the default limits, with two tones (440 Hz and 1 kHz at `level`), each through a gain. */
+function setup(level = 0.4) {
+  const e = instance(48000, DEFAULT_LIMITS);
+  const rig = new Rig(engineFor(e));
+  const t1 = rig.add('tone', { controls: { freq: 440, level } });
+  const t2 = rig.add('tone', { controls: { freq: 1000, level } });
+  return { e, rig, t1, t2, g1: rig.add('gain', { a: t1 }), g2: rig.add('gain', { a: t2 }) };
+}
+
+/**
+ * Plays `steps` one after the other, STEP frames apart, as one continuous
+ * render after a lead-in of `lead` frames, and measures each across its frame
+ * (counted from the start of this render).
+ * @param {ReturnType<typeof instance>} e
+ * @param {[string, () => unknown][]} steps
+ * @param {number} [lead] A multiple of 128.
+ */
+function play(e, steps, lead = STEP) {
+  const parts = [e.render(lead)];
+  const at = [];
+  for (const [, act] of steps) {
+    at.push(lead + at.length * STEP);
+    act();
+    parts.push(e.render(STEP));
+  }
+  const out = new Float32Array(2 * (lead + steps.length * STEP));
+  parts.reduce((o, p) => (out.set(p, o), o + p.length), 0);
+  return clicks(out, at.map((frame) => ({ frame })), e.glideFrames).map((c, i) => ({ what: steps[i][0], ...c }));
+}
+
+/** Logs each step and asserts that none clicks. */
+function noClick(results) {
+  for (const { what, frame, jump, own, bound } of results) {
+    console.log(`${what} (frame ${frame}): largest jump ${jump.toFixed(5)}, own step ${own.toFixed(5)}, bound ${bound.toFixed(5)}`);
+    assert.ok(jump <= bound, `${what}: ${jump} > ${bound}`);
+  }
+}
+
+test('add, insert, switch off and remove through the Rig make no click', () => {
+  const { e, rig, t1: tone, g1: gain } = setup(0.5);
+  rig.connect(0, 'in_a', gain); // before the first frame: nothing sounds yet
+  noClick(play(e, [
+    ['insert a split after the tone', () => rig.insert('split', tone)],
+    ['switch the split off', () => rig.switch(rig.readers(tone)[0][0], false)],
+    ['insert a limiter after the gain', () => rig.insert('limiter', gain)],
+    ['remove the split', () => rig.remove(rig.inputs(gain)[0])],
+    ['remove the limiter', () => rig.remove(rig.inputs(0)[0])],
+    ['switch the tone off', () => rig.switch(tone, false)],
+    ['switch the tone on', () => rig.switch(tone, true)],
+  ]));
+  assert.equal(e.x.eng_refused(), 0);
+  assert.equal(e.rejected, 0);
+  // The rig's copy and the engine agree on what is present: the output reads the gain, which reads the tone.
+  assert.deepEqual([rig.inputs(0)[0], rig.inputs(gain)[0]], [gain, tone]);
+  assert.throws(() => rig.remove(0), /cannot be removed/);
+});
+
+test('blocks added between two sounding tones, where the output heard one, and removed again make no click', () => {
+  const { e, rig, t2, g1, g2 } = setup();
+  rig.connect(0, 'in_a', g1);
+  let xf = -1;
+  let mix = -1;
+  noClick(play(e, [
+    ['add a crossfader at x = 0 from the first gain and the second', () => (xf = rig.add('crossfader', { a: g1, b: g2, controls: { x: 0 }, into: [[0, 'in_a']] }))],
+    ['move it to the middle', () => rig.set(xf, 'x', 0.5)],
+    ['remove it: the output takes both its inputs', () => rig.remove(xf)],
+    ['switch the second tone off', () => rig.switch(t2, false)],
+    ['take it off the output while it is silent', () => rig.connect(0, 'in_b', -1)],
+    ['switch the second tone on, unheard', () => rig.switch(t2, true)],
+    ['add a two-way gain from the first gain and the second', () => (mix = rig.add('gain', { a: g1, b: g2, into: [[0, 'in_a']] }))],
+    ['remove it: the output takes both its inputs', () => rig.remove(mix)],
+  ]));
+  assert.equal(e.x.eng_refused(), 0);
+  assert.equal(e.rejected, 0);
+  assert.deepEqual(rig.inputs(0), [g1, g2]);
+});
+
+test('a block added between two sources that the output summed on its two ports makes no click', () => {
+  const { e, rig, g1, g2 } = setup();
+  rig.connect(0, 'in_a', g1);
+  rig.connect(0, 'in_b', g2); // before the first frame: nothing sounds yet
+  /** @type {[number, 'in_a' | 'in_b'][]} */
+  const both = [[0, 'in_a'], [0, 'in_b']];
+  let xf = -1;
+  let mix = -1;
+  /** @type {number[][]} */
+  const heard = [];
+  noClick(play(e, [
+    ['add a crossfader in the middle on both ports of the output', () => heard.push(rig.inputs((xf = rig.add('crossfader', { a: g1, b: g2, controls: { x: 0.5 }, into: both })) && 0))],
+    ['remove it: the output takes both its inputs', () => rig.remove(xf)],
+    ['add a two-way gain on both ports of the output', () => heard.push(rig.inputs((mix = rig.add('gain', { a: g1, b: g2, into: both })) && 0))],
+    ['remove it', () => rig.remove(mix)],
+  ], 6016)); // both adds land where the two tones sum to about 0.7, so that sounding them twice would be a jump
+  // Each starts from a plus b, which the output heard, so one port takes it and the other is cleared.
+  assert.deepEqual(heard, [[xf, -1], [mix, -1]]);
+  assert.equal(e.x.eng_refused(), 0);
+  assert.equal(e.rejected, 0);
+  assert.deepEqual(rig.inputs(0), [g1, g2]);
+});
+
+test('a reader given with both ports hears the block once, and a crossfader cannot be given both', () => {
+  const { e, rig, g1, g2 } = setup();
+  rig.connect(0, 'in_a', g1); // in_b reads nothing; before the first frame: nothing sounds yet
+  /** @type {[number, 'in_a' | 'in_b'][]} */
+  const both = [[0, 'in_a'], [0, 'in_b']];
+  let gain = -1;
+  /** @type {number[][]} */
+  const heard = [];
+  noClick(play(e, [
+    ['add a gain after the first on both ports of the output, where in_b heard nothing', () => heard.push(rig.inputs((gain = rig.add('gain', { a: g1, into: both })) && 0))],
+    ['remove it', () => rig.remove(gain)],
+  ], 6016));
+  assert.deepEqual(heard, [[gain, -1]]); // once, not on both ports: that would sound the tone twice
+  assert.deepEqual(rig.inputs(0), [g1, -1]);
+  // A crossfader weighs its inputs: no block on one port, with the other cleared, gives what it heard.
+  const xf = rig.add('crossfader', { a: g1, b: g2, controls: { x: 1 } });
+  const free = rig.free('gain');
+  assert.throws(() => rig.add('gain', { a: g1, b: g2, into: [[xf, 'in_a'], [xf, 'in_b']] }), new RegExp(`block ${xf} weighs its two inputs`));
+  assert.deepEqual([rig.inputs(xf), rig.free('gain')], [[g1, g2], free]); // nothing was sent or recorded
+  e.render(1280);
+  assert.equal(e.x.eng_refused(), 0);
+  assert.equal(e.rejected, 0);
+});
+
+test('Rig operations sent at once on the same blocks take effect in the order they were sent', () => {
+  const { e, rig, g1: gain } = setup(0.5);
+  rig.connect(0, 'in_a', gain);
+  let split = -1;
+  let swap = -1;
+  noClick(play(e, [
+    ['insert a split after the gain', () => (split = rig.insert('split', gain))],
+    ['remove the split and at once put a gain in its place', () => {
+      rig.remove(split); // its reader is rewired one glide later
+      swap = rig.add('gain', { a: gain, into: [[0, 'in_a']] });
+    }],
+    ['remove that gain and at once add a gain again: the same block', () => {
+      rig.remove(swap);
+      assert.equal(rig.add('gain', { a: gain, into: [[0, 'in_a']] }), swap);
+    }],
+  ]));
+  assert.equal(e.x.eng_refused(), 0);
+  assert.equal(e.rejected, 0);
+  assert.deepEqual(rig.inputs(0), [swap, -1]);
+  // The engine reads what the Rig says: silencing the gain put in place silences the output.
+  rig.set(swap, 'gain', 0);
+  e.render(1280);
+  assert.equal(largestPeak(e.render(4800)), 0);
+});
+
+test('the measure across the frame flags a hard cut and an add without start', () => {
+  const { e, rig, g1, g2 } = setup();
+  rig.connect(0, 'in_a', g1);
+  const xf = rig.free('crossfader');
+  const batch = (/** @type {[number, string, number][]} */ list) => e.send(list.map(([block, c, value]) => ({ frame: 0, block, control: CONTROLS[c].id, value })), { relative: true });
+  const results = play(e, [
+    // What Rig.add sent before `start`: the crossfader starts from a plus b although the output heard only a.
+    ['a crossfader added without start', () => batch([[xf, 'present', 1], [xf, 'in_a', g1], [xf, 'in_b', g2], [xf, 'x', 0], [0, 'in_a', xf]])],
+    ['a hard cut: the output stops reading it at once', () => batch([[0, 'in_a', -1]])],
+  ]);
+  for (const { what, jump, bound } of results) {
+    console.log(`${what}: largest jump ${jump.toFixed(4)}, ${(jump / bound).toFixed(1)} times the bound`);
+    assert.ok(jump > 2 * bound, `${what}: ${jump} is not flagged`);
+  }
+});
+
+test('a block that passes two inputs is removed only into readers that can take both', () => {
+  const { e, rig, t1, t2 } = setup();
+  const sum = rig.add('gain', { a: t1, b: t2, into: [[0, 'in_a']] });
+  const xf = rig.add('crossfader', { a: sum, b: t1 });
+  assert.throws(() => rig.remove(sum), new RegExp(`block ${xf} can take only one`)); // a crossfader weighs its inputs
+  rig.remove(xf); // nothing reads it
+  rig.connect(0, 'in_b', t1);
+  assert.throws(() => rig.remove(sum), /free its in_b first/);
+  rig.connect(0, 'in_b', -1);
+  e.render(1280);
+  const batch = rig.remove(sum);
+  const g = e.glideFrames;
+  assert.deepEqual(batch.map((m) => [m.frame, m.block, m.control, m.value]), [[0, sum, 'on', 0], [g, 0, 'in_a', t1], [g, 0, 'in_b', t2], [g, sum, 'present', 0]]);
+  e.render(1280);
+  assert.equal(e.x.eng_refused(), 0);
+  assert.deepEqual(rig.inputs(0), [t1, t2]);
+  assert.throws(() => { for (;;) rig.add('tone'); }, /no free tone/);
+});

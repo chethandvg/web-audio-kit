@@ -1,0 +1,31 @@
+[package]
+name = "web-audio-kit"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "The engine host for sound in the browser: one audio-thread processor in WebAssembly whose blocks can be added, removed and switched off while it plays, driven by one message format."
+license = "Apache-2.0"
+authors = ["Chethan Dandebala Venkatarama"]
+repository = "https://github.com/chethandvg/web-audio-kit"
+homepage = "https://chethandvg.github.io/frequencies-of-life/repos/web-audio-kit/"
+readme = "README.md"
+keywords = ["web-audio", "audioworklet", "webassembly", "dj", "audio-engine"]
+categories = ["multimedia::audio", "wasm"]
+include = ["/src", "/README.md", "/LICENSE", "/NOTICE", "/CHANGELOG.md"]
+
+[dependencies]
+# All the sound maths (split, EQ, crossfader, limiter, playhead and interpolation) comes from
+# mixing-core; this crate only hosts it.
+mixing-core = "0.1.0"
+
+[dev-dependencies]
+# Message scripts are JSON; the examples and tests read them.
+serde_json = "1.0.154"
+# The seeded random numbers of the property tests (as in mixing-core).
+signal-core = "0.1.1"
+# Counts heap allocations, to check that rendering allocates nothing (MIT OR Apache-2.0).
+allocation-counter = "0.8.1"
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"

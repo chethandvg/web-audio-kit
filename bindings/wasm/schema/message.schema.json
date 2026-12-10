@@ -1,0 +1,37 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/chethandvg/web-audio-kit/schema/message.schema.json",
+  "title": "Web Audio kit message",
+  "description": "Set this control of this block to this value, at this frame. Generated from src/table.rs.",
+  "type": "object",
+  "required": ["block", "control", "value"],
+  "additionalProperties": false,
+  "properties": {
+    "frame": { "type": "integer", "minimum": 0, "description": "The engine frame it lands on (frames since the engine started). Left out: the start of the next block. A frame that has passed also means the start of the next block. A host may send a batch with frames counted from the frame it arrives at." },
+    "block": { "type": "integer", "minimum": 0, "maximum": 63, "description": "The block: 0 is the output, then the decks, tones, gains, splits, crossfaders and limiters, as many of each as the limits hold." },
+    "control": { "enum": ["present", "on", "in_a", "in_b", "level", "freq", "play", "rate", "seek", "interp", "gain", "low", "mid", "high", "kill_low", "kill_mid", "kill_high", "x", "curve", "start"], "description": "present: 1 adds the block, which fades in; 0 removes it, only once it is off and no block reads it. | on: 1 on, 0 off, with a 5 ms glide. Off, an effect passes its dry input and a source is silent and stands still. | in_a: The block feeding input a, or -1 for none. | in_b: The block feeding input b, or -1 for none. | level: Tone level, linear; glides. | freq: Tone frequency in Hz. | play: 1 plays, 0 pauses; both glide over 5 ms. | rate: Playback rate: 1 normal, 1.08 eight per cent faster, negative backwards. | seek: Jump to this position in track frames; a playing deck fades out, jumps and fades in. | interp: 0 linear, 1 cubic (Catmull-Rom) interpolation. | gain: Gain, linear (4 is +12 dB); glides. | low: Low band gain, linear; glides. | mid: Mid band gain, linear; glides. | high: High band gain, linear; glides. | kill_low: 1 removes the low band; glides. | kill_mid: 1 removes the mid band; glides. | kill_high: 1 removes the high band; glides. | x: Fader position: 0 only input a, 1 only input b; glides. | curve: 0 smooth (constant power), 1 sharp (cut). | start: Only in the frame the block is added: what it fades in from, so that its readers hear no jump: 3 input a plus input b (its dry input), 1 input a, 2 input b, 0 silence. The inputs left out join over 5 ms once it has faded in or is switched." },
+    "value": { "type": "number" }
+  },
+  "allOf": [
+    { "if": { "properties": { "control": { "const": "present" } } }, "then": { "properties": { "value": { "type": "integer", "minimum": 0, "maximum": 1 } } } },
+    { "if": { "properties": { "control": { "const": "on" } } }, "then": { "properties": { "value": { "type": "integer", "minimum": 0, "maximum": 1 } } } },
+    { "if": { "properties": { "control": { "const": "in_a" } } }, "then": { "properties": { "value": { "type": "integer", "minimum": -1, "maximum": 63 } } } },
+    { "if": { "properties": { "control": { "const": "in_b" } } }, "then": { "properties": { "value": { "type": "integer", "minimum": -1, "maximum": 63 } } } },
+    { "if": { "properties": { "control": { "const": "level" } } }, "then": { "properties": { "value": { "type": "number", "minimum": 0, "maximum": 1 } } } },
+    { "if": { "properties": { "control": { "const": "freq" } } }, "then": { "properties": { "value": { "type": "number", "minimum": 1, "maximum": 20000 } } } },
+    { "if": { "properties": { "control": { "const": "play" } } }, "then": { "properties": { "value": { "type": "integer", "minimum": 0, "maximum": 1 } } } },
+    { "if": { "properties": { "control": { "const": "rate" } } }, "then": { "properties": { "value": { "type": "number", "minimum": -4, "maximum": 4 } } } },
+    { "if": { "properties": { "control": { "const": "seek" } } }, "then": { "properties": { "value": { "type": "number", "minimum": 0, "maximum": 281474976710656 } } } },
+    { "if": { "properties": { "control": { "const": "interp" } } }, "then": { "properties": { "value": { "type": "integer", "minimum": 0, "maximum": 1 } } } },
+    { "if": { "properties": { "control": { "const": "gain" } } }, "then": { "properties": { "value": { "type": "number", "minimum": 0, "maximum": 4 } } } },
+    { "if": { "properties": { "control": { "const": "low" } } }, "then": { "properties": { "value": { "type": "number", "minimum": 0, "maximum": 4 } } } },
+    { "if": { "properties": { "control": { "const": "mid" } } }, "then": { "properties": { "value": { "type": "number", "minimum": 0, "maximum": 4 } } } },
+    { "if": { "properties": { "control": { "const": "high" } } }, "then": { "properties": { "value": { "type": "number", "minimum": 0, "maximum": 4 } } } },
+    { "if": { "properties": { "control": { "const": "kill_low" } } }, "then": { "properties": { "value": { "type": "integer", "minimum": 0, "maximum": 1 } } } },
+    { "if": { "properties": { "control": { "const": "kill_mid" } } }, "then": { "properties": { "value": { "type": "integer", "minimum": 0, "maximum": 1 } } } },
+    { "if": { "properties": { "control": { "const": "kill_high" } } }, "then": { "properties": { "value": { "type": "integer", "minimum": 0, "maximum": 1 } } } },
+    { "if": { "properties": { "control": { "const": "x" } } }, "then": { "properties": { "value": { "type": "number", "minimum": 0, "maximum": 1 } } } },
+    { "if": { "properties": { "control": { "const": "curve" } } }, "then": { "properties": { "value": { "type": "integer", "minimum": 0, "maximum": 1 } } } },
+    { "if": { "properties": { "control": { "const": "start" } } }, "then": { "properties": { "value": { "type": "integer", "minimum": 0, "maximum": 3 } } } }
+  ]
+}
