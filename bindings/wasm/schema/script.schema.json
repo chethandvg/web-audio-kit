@@ -11,6 +11,7 @@
     "description": { "type": "string" },
     "sampleRate": { "type": "integer", "minimum": 8000, "maximum": 384000 },
     "frames": { "type": "integer", "minimum": 1, "description": "Frames to render." },
+    "channels": { "enum": [2, 4], "description": "Channels of the output rendered and compared: 2, the main output (left out, 2), or 4, the headphones' too." },
     "limits": {
       "type": "object",
       "description": "How many blocks of each kind; left out, the engine's defaults. At most 64 blocks in all.",
@@ -23,7 +24,12 @@
         "crossfaders": { "type": "integer", "minimum": 0, "description": "crossfaders" },
         "limiters": { "type": "integer", "minimum": 0, "description": "limiters" },
         "filters": { "type": "integer", "minimum": 0, "description": "DJ filters" },
-        "trackSamples": { "type": "integer", "minimum": 0, "description": "the most 16-bit samples one deck may hold" }
+        "pads": { "type": "integer", "minimum": 0, "description": "sets of sampler pads" },
+        "drums": { "type": "integer", "minimum": 0, "description": "drum machines" },
+        "synths": { "type": "integer", "minimum": 0, "description": "synths" },
+        "fx": { "type": "integer", "minimum": 0, "description": "effects units" },
+        "trackSamples": { "type": "integer", "minimum": 0, "description": "the most 16-bit samples one deck may hold" },
+        "soundSamples": { "type": "integer", "minimum": 0, "description": "the most 16-bit samples one sound of the pads or the drum machine may hold" }
       }
     },
     "tracks": {
@@ -38,6 +44,20 @@
           "material": { "const": "test", "description": "The built-in test material (stereo kick, chord and hat), made by the engine itself on both sides." },
           "seconds": { "type": "number", "exclusiveMinimum": 0, "maximum": 600 },
           "sampleRate": { "type": "integer", "minimum": 8000, "maximum": 384000 }
+        }
+      }
+    },
+    "sounds": {
+      "type": "array",
+      "description": "Built-in sounds loaded into sounds of pads or drum machines before the first block.",
+      "items": {
+        "type": "object",
+        "required": ["block", "sound", "kit"],
+        "additionalProperties": false,
+        "properties": {
+          "block": { "type": "integer", "minimum": 1, "maximum": 63 },
+          "sound": { "type": "integer", "minimum": 0, "maximum": 31 },
+          "kit": { "type": "integer", "minimum": 0, "maximum": 15, "description": "The number of a built-in sound (KIT), made by the engine itself on both sides at the script's sample rate." }
         }
       }
     },

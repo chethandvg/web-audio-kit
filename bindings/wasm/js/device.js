@@ -18,7 +18,12 @@
  * @property {number} crossfaders
  * @property {number} limiters
  * @property {number} filters
+ * @property {number} pads Sets of sampler pads.
+ * @property {number} drums Drum machines.
+ * @property {number} synths Synths.
+ * @property {number} fx Effects units (each holds 3 s of stereo sound for its echo).
  * @property {number} trackMinutes The longest stereo track a deck holds: the memory per track.
+ * @property {number} soundSeconds The longest stereo sound one pad (or row of the drum machine) holds.
  * @property {number} chunkSamples 16-bit samples per loading chunk (at most 32768).
  * @property {number} loadWindow Chunks in flight while a track loads.
  * @property {number} outputOffsetMs Added to the delay the browser reports (from a tap calibration).
@@ -27,6 +32,10 @@
  * @property {readonly string[]} ownReaders Formats our own reader can take when the browser cannot (decode.js).
  * @property {number} memoryGB The most memory (GB, as `navigator.deviceMemory` reports it) of the
  *   devices the row is for: `small` up to this, `standard` above it and wherever nothing is reported.
+ * @property {number} cueLateMs An output whose delay (outputDelay's totalMs) is over this is too late to cue
+ *   by ear: the hand moves and the sound answers that much later. Bluetooth headphones were about 0.4 s
+ *   late on the owner's Android phone (DJ build plan, section 17), while the browser reported 8 ms there,
+ *   so an app says the Bluetooth figure in words as well.
  */
 
 /**
@@ -38,19 +47,26 @@
  * Soundcheck results from one arrive, and then a value here changes. The
  * blocks of each kind must hold every level of the app that fits the row's
  * decks (Patchdeck's tests count them): `standard` the four-deck level, with
- * two gains per channel and one for the master (9), `small` the two-deck ones (5).
+ * two gains per channel, one for the master and two that sum the second effects unit's four inputs (11),
+ * and its two effects units; `small` the two-deck ones (7 gains: at level 6 two gains sum the master's
+ * four inputs, the effects and the three players; one effects unit).
  * @type {Readonly<Record<'standard' | 'small', Readonly<DeviceSettings>>>}
  */
 export const SETTINGS = Object.freeze({
   standard: Object.freeze({
     decks: 4,
     tones: 2,
-    gains: 9,
+    gains: 11,
     splits: 4,
     crossfaders: 2,
     limiters: 2,
     filters: 4,
+    pads: 1,
+    drums: 1,
+    synths: 1,
+    fx: 2,
     trackMinutes: 10,
+    soundSeconds: 8,
     chunkSamples: 32768,
     loadWindow: 16,
     outputOffsetMs: 0,
@@ -58,16 +74,22 @@ export const SETTINGS = Object.freeze({
     readingsPerSecond: 60,
     ownReaders: Object.freeze(['aiff', 'alac']),
     memoryGB: Infinity,
+    cueLateMs: 100,
   }),
   small: Object.freeze({
     decks: 2,
     tones: 1,
-    gains: 5,
+    gains: 7,
     splits: 2,
     crossfaders: 1,
     limiters: 1,
     filters: 2,
+    pads: 1,
+    drums: 1,
+    synths: 1,
+    fx: 1,
     trackMinutes: 6,
+    soundSeconds: 4,
     chunkSamples: 16384,
     loadWindow: 8,
     outputOffsetMs: 0,
@@ -75,6 +97,7 @@ export const SETTINGS = Object.freeze({
     readingsPerSecond: 30,
     ownReaders: Object.freeze(['aiff', 'alac']),
     memoryGB: 4,
+    cueLateMs: 100,
   }),
 });
 
@@ -121,8 +144,8 @@ export const samplesOf = (frames, channels) => frames * Math.min(2, channels);
  * @returns {import('./host.js').Limits}
  */
 export function engineLimits(s, sampleRate) {
-  const { decks, tones, gains, splits, crossfaders, limiters, filters } = s;
-  return { decks, tones, gains, splits, crossfaders, limiters, filters, trackSamples: Math.round(s.trackMinutes * 60 * sampleRate * 2) };
+  const { decks, tones, gains, splits, crossfaders, limiters, filters, pads, drums, synths, fx } = s;
+  return { decks, tones, gains, splits, crossfaders, limiters, filters, pads, drums, synths, fx, trackSamples: Math.round(s.trackMinutes * 60 * sampleRate * 2), soundSamples: Math.round(s.soundSeconds * sampleRate * 2) };
 }
 
 function storage() {
@@ -242,4 +265,155 @@ export function setOutputOffset(ms, store = storage(), row = SETTINGS[deviceClas
   } catch {
     return false;
   }
+}
+
+// --- where the headphones are heard: the routes of the engine's cue mix ----------------------------
+// The engine computes the cue mix always and gives four channels (table.js, OUTPUTS): 1 and 2 the main
+// output, 3 and 4 the headphones. A route says how they reach the ears. Which routes a device offers is
+// found by looking at what the browser can do, never at its name.
+
+/**
+ * The routes, by name, and the engine's `route` control for each (0: the master in stereo on channels 1
+ * and 2; 1: Split, the master in mono on 1 and the headphones in mono on 2).
+ *   master  no headphones: the master in stereo, as without a cue
+ *   split   one output for both: the master in mono in one ear, the headphones in mono in the other (a
+ *           DJ split cable, which sends each channel to its own plug, or one ear each of ordinary
+ *           headphones; an ordinary headphone splitter sends both channels to both plugs); every device can do it
+ *   four    an output of four channels or more (a DJ sound card): the master on 1 and 2, the headphones on
+ *           3 and 4
+ *   device  a second output device for the headphones, through a second audio context that chooses its
+ *           output (setSinkId). Two devices keep two clocks, so the headphones can drift against the master
+ *           over a long set, and the way between the two contexts adds its own delay
+ * @type {Readonly<Record<'master' | 'split' | 'four' | 'device', 0 | 1>>}
+ */
+export const ROUTES = Object.freeze({ master: 0, split: 1, four: 0, device: 0 });
+
+/**
+ * The route a device starts with, and falls back to where a kept route is no longer offered: the master in
+ * stereo, as without headphones, so that choosing a level or unplugging a card never changes what the
+ * speakers play. Split changes the main output (the mix in mono in one ear), so it is chosen on purpose.
+ */
+export const DEFAULT_ROUTE = 'master';
+
+/**
+ * The routes this device offers, in the order of ROUTES: master and split everywhere; four where the
+ * output has four channels or more (the context's destination says so: maxChannelCount); device where
+ * an audio context can choose its output and the browser lists its outputs.
+ * @param {{ destination: { maxChannelCount: number } } | null} ctx
+ * @param {any} [g] The global object.
+ * @returns {('master' | 'split' | 'four' | 'device')[]}
+ */
+export function routesHere(ctx, g = globalThis) {
+  /** @type {('master' | 'split' | 'four' | 'device')[]} */
+  const out = ['master', 'split'];
+  if ((ctx?.destination?.maxChannelCount ?? 0) >= 4) out.push('four');
+  if ('setSinkId' in (g.AudioContext?.prototype ?? {}) && typeof g.navigator?.mediaDevices?.enumerateDevices === 'function') out.push('device');
+  return out;
+}
+
+/**
+ * The output devices the browser lists, each with an id and a name. A browser lists them all only to a
+ * page that may use the microphone (askOutputs); before that it may list none, or one without an id.
+ * @param {any} [nav]
+ * @returns {Promise<{ id: string, name: string }[]>}
+ */
+export async function audioOutputs(nav = globalThis.navigator) {
+  try {
+    /** @type {{ kind: string, deviceId: string, label: string, groupId?: string }[]} */
+    const all = (await nav.mediaDevices.enumerateDevices()).filter((/** @type {any} */ d) => d.kind === 'audiooutput');
+    // The browser's aliases ('default', and 'communications' on Windows) and every entry of the default
+    // output's own device (its groupId) are the speakers the room hears: never a place for the headphones.
+    const room = all.find((d) => d.deviceId === 'default')?.groupId;
+    return all
+      .filter((d) => d.deviceId && d.deviceId !== 'default' && d.deviceId !== 'communications' && !(room && d.groupId === room))
+      .map((d, i) => ({ id: d.deviceId, name: d.label || `Output ${i + 1}` }));
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Asks the browser once for the microphone so that it lists every output, stops the microphone at
+ * once (nothing is heard or kept), then lists the outputs. Call it from a tap.
+ * @param {any} [nav]
+ */
+export async function askOutputs(nav = globalThis.navigator) {
+  try {
+    const stream = await nav.mediaDevices.getUserMedia({ audio: true });
+    for (const track of stream.getTracks()) track.stop();
+  } catch {
+    // refused: the list stays as the browser gives it
+  }
+  return audioOutputs(nav);
+}
+
+/**
+ * The main path of each engine node, made by connectRoute and kept while the route changes: whether it
+ * takes four channels, the splitter that picks the node's channels apart (two-channel routes), and how to
+ * undo it.
+ * @type {WeakMap<AudioNode, { four: boolean, pick: ChannelSplitterNode | null, undo: () => void }>}
+ */
+const MAIN = new WeakMap();
+
+/**
+ * Connects the engine's node (four channels: Engine.create with `channels: 4`) to the speakers for a
+ * route. The main path is made once per node and kept while the route changes: for every route of two
+ * channels a splitter and a merger pick channels 1 and 2 out for a destination of two, so what reaches
+ * the speakers does not depend on how the browser mixes four channels down to two (a destination that
+ * mixed them, as "speakers" does, would add the headphones to the master at half level). For the route
+ * `four`, where the destination has four channels, the node goes to it whole, one for one ("discrete").
+ * The route `device` also sends channels 3 and 4 to a second audio context whose output is `sinkId`.
+ * Resolves with what to stop before the next route (the second device; the main path stays).
+ * @param {AudioContext} ctx
+ * @param {AudioNode} node
+ * @param {'master' | 'split' | 'four' | 'device'} route
+ * @param {{ sinkId?: string, g?: any }} [options]
+ * @returns {Promise<{ route: string, second: AudioContext | null, stop: () => void }>}
+ */
+export async function connectRoute(ctx, node, route, { sinkId = '', g = globalThis } = {}) {
+  const dest = ctx.destination;
+  const four = route === 'four' && dest.maxChannelCount >= 4;
+  let main = MAIN.get(node);
+  if (main?.four !== four) {
+    dest.channelCountMode = 'explicit';
+    dest.channelInterpretation = 'discrete';
+    dest.channelCount = four ? 4 : 2;
+    const old = main;
+    if (four) {
+      node.connect(dest);
+      main = { four, pick: null, undo: () => node.disconnect(dest) };
+    } else {
+      const pick = ctx.createChannelSplitter(4);
+      const both = ctx.createChannelMerger(2);
+      node.connect(pick);
+      pick.connect(both, 0, 0);
+      pick.connect(both, 1, 1);
+      both.connect(dest);
+      main = { four, pick, undo: () => (node.disconnect(pick), both.disconnect()) };
+    }
+    old?.undo(); // in the same task as the new path, so the change lands at once
+    MAIN.set(node, main);
+  }
+  if (route !== 'device' || !main?.pick) return { route, second: null, stop: () => {} };
+  const pick = main.pick;
+  const merge = ctx.createChannelMerger(2);
+  const stream = ctx.createMediaStreamDestination();
+  pick.connect(merge, 2, 0);
+  pick.connect(merge, 3, 1);
+  merge.connect(stream);
+  const second = new g.AudioContext({ latencyHint: 'interactive' });
+  const stop = () => {
+    pick.disconnect(merge);
+    merge.disconnect();
+    second.close().catch(() => {});
+  };
+  try {
+    await second.setSinkId(sinkId);
+    second.createMediaStreamSource(stream.stream).connect(second.destination);
+    await second.resume();
+  } catch (err) {
+    stop();
+    throw err;
+  }
+  return { route, second, stop };
 }

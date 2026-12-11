@@ -1,0 +1,23 @@
+{
+  "$schema": "../../bindings/wasm/schema/script.schema.json",
+  "description": "A deck's loops and cue jumps: a loop with ends between frames at 1.02 times the speed, halved while the place is past its new end, left; a jump while playing (to a cue point); then backwards in a loop, which wraps at its start. The loop starts just after a hat of the test material, so each pass begins with its attack (a step of up to 0.25, the sound's own); the messages land away from those attacks, so that the click measure, which takes the sound's own steps from either side of a message, does not count an attack as a click.",
+  "sampleRate": 48000,
+  "frames": 384000,
+  "tracks": [{ "block": 1, "material": "test", "seconds": 8, "sampleRate": 48000 }],
+  "messages": [
+    { "frame": 0, "block": 1, "control": "present", "value": 1 },
+    { "frame": 0, "block": 0, "control": "in_a", "value": 1 },
+    { "frame": 0, "block": 1, "control": "rate", "value": 1.02 },
+    { "frame": 0, "block": 1, "control": "loop_in", "value": 24000.5 },
+    { "frame": 0, "block": 1, "control": "loop_out", "value": 48000.25 },
+    { "frame": 0, "block": 1, "control": "loop", "value": 1 },
+    { "frame": 0, "block": 1, "control": "play", "value": 1 },
+    { "frame": 100003, "block": 1, "control": "loop_out", "value": 36000.125 },
+    { "frame": 205000, "block": 1, "control": "loop", "value": 0 },
+    { "frame": 250011, "block": 1, "control": "seek", "value": 126000.75 },
+    { "frame": 300000, "block": 1, "control": "loop_in", "value": 150000 },
+    { "frame": 300000, "block": 1, "control": "loop_out", "value": 166000.5 },
+    { "frame": 300000, "block": 1, "control": "loop", "value": 1 },
+    { "frame": 300000, "block": 1, "control": "rate", "value": -1 }
+  ]
+}

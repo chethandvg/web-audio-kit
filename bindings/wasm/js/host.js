@@ -29,7 +29,12 @@ import { CHUNK_SAMPLES, CONTROLS, KINDS, READING_STRIDE } from './table.js';
  * @property {number} crossfaders
  * @property {number} limiters
  * @property {number} filters DJ filters.
+ * @property {number} [pads] Sets of sampler pads.
+ * @property {number} [drums] Drum machines.
+ * @property {number} [synths] Synths.
+ * @property {number} fx Effects units.
  * @property {number} trackSamples The most 16-bit samples one deck may hold.
+ * @property {number} [soundSamples] The most 16-bit samples one sound of the pads or the drum machine may hold.
  */
 
 /**
@@ -46,7 +51,7 @@ import { CHUNK_SAMPLES, CONTROLS, KINDS, READING_STRIDE } from './table.js';
  * @property {number} low RMS level of the low band of the block's output.
  * @property {number} mid RMS level of the mid band.
  * @property {number} high RMS level of the high band.
- * @property {number} position A deck's place in its track, in track frames (0 for other kinds).
+ * @property {number} position A deck's place in its track, in track frames; the output's: the desk's place in beats (its clock); a drum machine's: the step it played last (0 to 15, -1 at rest); pads' and a synth's: the engine frame on which their newest hit or note began to sound (0 for other kinds).
  * @property {number} peak The largest absolute sample of the block's output since the reading before (above 1 is over full scale).
  * @property {number} rms RMS level of the block's whole output. Where two bands overlap (at a crossover each carries half the sound) the bands' powers add to less than it, so it is measured on its own.
  * @property {number} left RMS level of the left channel of the block's output.
@@ -90,20 +95,24 @@ export class Engine {
    * @param {Limits} [options.limits] Blocks of each kind.
    * @param {[number, number, number][]} [options.reserve] [deck, frames, channels]: room set up before the first block.
    * @param {Message[]} [options.messages] Queued before the first block.
-   * @param {{ block: number, channels: number, sampleRate: number, data: Int16Array }[]} [options.preload] Tracks loaded before the first block (scripts).
+   * @param {{ block: number, sound?: number, channels: number, sampleRate: number, data: Int16Array }[]} [options.preload] Tracks (and, with `sound`, sounds of pads or a drum machine) loaded before the first block (scripts).
    * @param {number} [options.readingsPerSecond]
+   * @param {2 | 4} [options.channels] The node's output channels: 2, the main output (the master, or Split); 4 adds the
+   *   headphones in stereo on channels 3 and 4, for a four-channel output or a second device. Connect a node of four with
+   *   device.js's connectRoute: for a destination of two it picks channels 1 and 2 out (a destination that mixed four
+   *   channels down to two would add the headphones to the master).
    * @returns {Promise<Engine>}
    */
   static async create(ctx, { module, bytes }, options = {}) {
     const row = settings();
-    const { limits = engineLimits(row, ctx.sampleRate), reserve = [], messages = [], preload = [], readingsPerSecond = row.readingsPerSecond } = options;
+    const { limits = engineLimits(row, ctx.sampleRate), reserve = [], messages = [], preload = [], readingsPerSecond = row.readingsPerSecond, channels = 2 } = options;
     await ctx.audioWorklet.addModule(PROCESSOR_URL);
     const events = messages.map(toEvent);
     /** @param {object} wasm */
     const nodeOptions = (wasm) => ({
       numberOfInputs: 0,
       numberOfOutputs: 1,
-      outputChannelCount: [2],
+      outputChannelCount: [channels],
       processorOptions: { ...wasm, limits, reserve, events, preload, readingsPerSecond },
     });
     try {
@@ -134,6 +143,12 @@ export class Engine {
     /** Messages refused when applied, and refused by the queue, as of the latest readings. */
     this.refused = 0;
     this.rejected = 0;
+    /**
+     * @type {number | null} The context's frame of engine frame 0, as of the latest readings: engine frame f is
+     * context time (f + origin) / sampleRate. The engine counts its own frames from its first block, which is
+     * not the context's first; null where the audio thread does not count the context's frames (currentFrame).
+     */
+    this.origin = null;
     /** @type {string[]} The kind of every block, by id. */
     this.layout = [];
     this.glideFrames = 0;
@@ -145,6 +160,7 @@ export class Engine {
         this.peaks.add(data.v);
         this.refused = data.refused;
         this.rejected = data.rejected;
+        this.origin = data.origin ?? null;
       }
       for (const fn of this.listeners.get(data.type) ?? []) fn(data);
     };
@@ -259,7 +275,8 @@ export class Engine {
   }
 
   /**
-   * Hands a decoded track to a deck. Each chunk is converted to 16 bits here,
+   * Hands a decoded track to a deck, or with `sound` a decoded sound to sound `sound` of pads or a drum
+   * machine (it must be at the engine's own rate, and the engine refuses it while that sound plays). Each chunk is converted to 16 bits here,
    * just before it is sent. At most `window` chunks are in flight: the audio
    * thread stores one per block and answers each, and every answer lets the
    * next chunk go. The engine refuses a load while the deck can be heard
@@ -269,12 +286,12 @@ export class Engine {
    * come from this device's row of the settings table (device.js).
    * @param {number} block
    * @param {Track} track
-   * @param {{ chunkSamples?: number, window?: number, timeoutMs?: number }} [options]
+   * @param {{ chunkSamples?: number, window?: number, timeoutMs?: number, sound?: number }} [options]
    * @returns {Promise<{ ok: boolean, block: number, frames: number, chunks: number, ms: number, replaced?: boolean }>}
    */
   load(block, { sampleRate, channels }, options = {}) {
     const row = settings();
-    const { chunkSamples = row.chunkSamples, window = row.loadWindow, timeoutMs = 120000 } = options;
+    const { chunkSamples = row.chunkSamples, window = row.loadWindow, timeoutMs = 120000, sound } = options;
     const ch = channels.slice(0, 2);
     const n = ch.length;
     const frames = ch[0].length;
@@ -307,7 +324,7 @@ export class Engine {
         else if (sent * per < frames) send();
       });
       this.stopLoad.set(block, end);
-      this.port.postMessage({ type: 'load', id, block, frames, channels: n, sampleRate: Math.round(sampleRate) });
+      this.port.postMessage({ type: 'load', id, block, sound, frames, channels: n, sampleRate: Math.round(sampleRate) });
       if (frames === 0) end({ ok: false });
       while (sent < window && sent * per < frames) send();
     });
@@ -319,14 +336,18 @@ export class Engine {
   }
 
   /**
-   * Renders `blocks` blocks of the full two-deck rig on a second engine on the
-   * audio thread, at `sampleRate` (the context's when left out). It blocks
-   * that thread: for tests only.
+   * Renders `blocks` blocks of a rig on a second engine on the audio thread,
+   * one block at a time, at `sampleRate` (the context's when left out):
+   * `rig` 0 the full two-deck rig, 1 the four-deck rig with Keep key on every
+   * deck, 2 the same with all four decks jumping together every 2 s. Resolves
+   * with the whole time (`ms`) and the largest block (`maxMs`, to the clock's
+   * resolution). It blocks that thread: for tests only.
    * @param {number} blocks
    * @param {number} [sampleRate]
+   * @param {0 | 1 | 2} [rig]
    */
-  bench(blocks, sampleRate) {
-    return this.request({ type: 'bench', blocks, sampleRate }, 'bench', 60000);
+  bench(blocks, sampleRate, rig = 0) {
+    return this.request({ type: 'bench', blocks, sampleRate, rig }, 'bench', 120000);
   }
 }
 

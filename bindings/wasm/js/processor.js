@@ -19,6 +19,8 @@ const HAS_PERFORMANCE = typeof performance !== 'undefined' && typeof performance
 const CLOCK = HAS_PERFORMANCE ? 'performance.now' : 'Date.now';
 const clock = HAS_PERFORMANCE ? () => performance.now() : () => Date.now();
 const LATE_MS = 20;
+/** Whether this thread counts the context's frames (currentFrame): then each reading says which engine frame is which context frame. */
+const HAS_CURRENT_FRAME = typeof currentFrame === 'number';
 
 /** What this thread offers: measured, never assumed from the browser's name. */
 function probe() {
@@ -38,7 +40,7 @@ class EngineProcessor extends AudioWorkletProcessor {
     const module = o.module ?? new WebAssembly.Module(o.bytes);
     const x = (this.x = new WebAssembly.Instance(module, {}).exports);
     const l = o.limits;
-    if (!x.eng_init(sampleRate, l.decks, l.tones, l.gains, l.splits, l.crossfaders, l.limiters, l.filters, l.trackSamples)) {
+    if (!x.eng_init(sampleRate, l.decks, l.tones, l.gains, l.splits, l.crossfaders, l.limiters, l.filters, l.pads ?? 0, l.drums ?? 0, l.synths ?? 0, l.fx ?? 0, l.trackSamples, l.soundSamples ?? 0)) {
       throw new Error('the engine refused its setup (sample rate or limits)');
     }
     // Room for tracks, set up before the first block: loading a track up to
@@ -57,7 +59,7 @@ class EngineProcessor extends AudioWorkletProcessor {
     this.queue = []; // chunks waiting to be stored, oldest first
     for (const t of o.preload) { // before the first block (scripts), so all at once
       const frames = t.data.length / t.channels;
-      let ok = x.eng_load(t.block, frames, t.channels, t.sampleRate) === 1;
+      let ok = this.start(t.block, t.sound, frames, t.channels, t.sampleRate);
       // A fixed step: a store that grows memory leaves this.chunk detached (length 0) until the next store.
       const step = x.eng_chunk_len();
       for (let i = 0; ok && i < t.data.length; i += step) ok = this.store(t.block, t.channels, t.data.subarray(i, i + step));
@@ -74,8 +76,8 @@ class EngineProcessor extends AudioWorkletProcessor {
     const x = this.x;
     const buffer = (this.buffer = x.memory.buffer);
     const out = x.eng_out_ptr();
-    this.outL = new Float32Array(buffer, out, 128);
-    this.outR = new Float32Array(buffer, out + 512, 128);
+    // the engine's four output channels, 128 samples each: main left and right, headphones left and right
+    this.outs = [0, 1, 2, 3].map((c) => new Float32Array(buffer, out + 512 * c, 128));
     this.chunk = new Int16Array(buffer, x.eng_chunk_ptr(), x.eng_chunk_len());
     this.readings = new Float64Array(buffer, x.eng_readings(), x.eng_readings_len());
   }
@@ -101,7 +103,13 @@ class EngineProcessor extends AudioWorkletProcessor {
     for (const [frame, block, control, value] of list) this.rejected += 1 - x.eng_event(base + frame, block, control, value);
   }
 
-  /** Copies one chunk of interleaved 16-bit samples into the deck through the loading buffer. */
+  /** Starts loading a deck's track, or (with `sound`) a sound of pads or a drum machine. */
+  start(block, sound, frames, channels, rate) {
+    const x = this.x;
+    return (sound === undefined ? x.eng_load(block, frames, channels, rate) : x.eng_load_sound(block, sound, frames, channels, rate)) === 1;
+  }
+
+  /** Copies one chunk of interleaved 16-bit samples into the deck (or the sound) through the loading buffer. */
   store(block, channels, part) {
     this.fresh();
     this.chunk.set(part);
@@ -127,8 +135,8 @@ class EngineProcessor extends AudioWorkletProcessor {
       case 'events':
         this.events(m.ev, m.relative);
         break;
-      case 'load': { // a newer load of a deck replaces the one still arriving
-        const ok = x.eng_load(m.block, m.frames, m.channels, m.sampleRate) === 1;
+      case 'load': { // a newer load of a block replaces the one still arriving
+        const ok = this.start(m.block, m.sound, m.frames, m.channels, m.sampleRate);
         this.loading.set(m.block, { id: m.id, frames: m.frames, channels: m.channels, got: 0, ok });
         this.queue = this.queue.filter((c) => c.block !== m.block);
         if (!ok) this.port.postMessage({ type: 'ack', id: m.id, block: m.block, got: 0, done: true, ok: false });
@@ -146,10 +154,18 @@ class EngineProcessor extends AudioWorkletProcessor {
         break;
       case 'bench': { // blocks this thread on purpose: run it last
         const rate = m.sampleRate ?? sampleRate;
-        x.eng_bench(rate, 0);
+        const rig = m.rig ?? 0;
+        x.eng_bench(rate, 0, rig);
+        // One block at a time, so that the largest block is known too (to the clock's resolution).
+        let maxMs = 0;
+        let sum = 0;
         const t = clock();
-        const sum = x.eng_bench(rate, m.blocks);
-        this.port.postMessage({ type: 'bench', blocks: m.blocks, sampleRate: rate, ms: clock() - t, sum, clock: CLOCK });
+        for (let i = 0; i < m.blocks; i++) {
+          const b = clock();
+          sum += x.eng_bench(rate, 1, rig);
+          maxMs = Math.max(maxMs, clock() - b);
+        }
+        this.port.postMessage({ type: 'bench', blocks: m.blocks, rig, sampleRate: rate, ms: clock() - t, maxMs, sum, clock: CLOCK });
         break;
       }
     }
@@ -184,13 +200,14 @@ class EngineProcessor extends AudioWorkletProcessor {
     this.fresh();
     x.eng_render(128);
     const out = outputs[0];
-    out[0].set(this.outL);
-    if (out.length > 1) out[1].set(this.outR);
+    for (let c = 0; c < out.length && c < 4; c++) out[c].set(this.outs[c]);
     this.readAcc += 128;
     if (this.readAcc >= this.readEvery) {
       this.readAcc -= this.readEvery;
       x.eng_readings();
-      this.port.postMessage({ type: 'r', v: this.readings.slice(), refused: x.eng_refused(), rejected: this.rejected });
+      // origin: the context's frame of engine frame 0 (this block began on currentFrame; the engine has moved on 128)
+      const origin = HAS_CURRENT_FRAME ? currentFrame + 128 - x.eng_frame() : null;
+      this.port.postMessage({ type: 'r', v: this.readings.slice(), refused: x.eng_refused(), rejected: this.rejected, origin });
     }
     if (this.queue.length) {
       this.take();

@@ -23,11 +23,19 @@ pub enum Kind {
     Limiter,
     /// The DJ filter: one control from low-pass through neutral to high-pass, and Edge.
     Filter,
+    /// Sampler pads: one-shot sounds, each hit at once or on the desk's next snapped beat.
+    Pads,
+    /// The drum machine: 16 steps by 4 rows of one-shot sounds, timed by the desk's clock, with swing.
+    Drums,
+    /// The synth: 8 notes at once, four waves with no false tones above the Nyquist limit, a filter and an envelope.
+    Synth,
+    /// The effects unit: echo, reverb or flanger, its time in beats of the desk's tempo.
+    Fx,
 }
 
 impl Kind {
     /// Every kind, in id order. Blocks are laid out in this order too, after block 0.
-    pub const ALL: [Kind; 8] = [
+    pub const ALL: [Kind; 12] = [
         Kind::Output,
         Kind::Deck,
         Kind::Tone,
@@ -36,6 +44,10 @@ impl Kind {
         Kind::Crossfader,
         Kind::Limiter,
         Kind::Filter,
+        Kind::Pads,
+        Kind::Drums,
+        Kind::Synth,
+        Kind::Fx,
     ];
 
     /// The kind's number.
@@ -59,12 +71,19 @@ impl Kind {
             Kind::Crossfader => "crossfader",
             Kind::Limiter => "limiter",
             Kind::Filter => "filter",
+            Kind::Pads => "pads",
+            Kind::Drums => "drums",
+            Kind::Synth => "synth",
+            Kind::Fx => "fx",
         }
     }
 
     /// A source makes sound and has no inputs; switched off it is silent and stands still.
     pub fn is_source(self) -> bool {
-        matches!(self, Kind::Deck | Kind::Tone)
+        matches!(
+            self,
+            Kind::Deck | Kind::Tone | Kind::Pads | Kind::Drums | Kind::Synth
+        )
     }
 
     /// What the block gives when it is switched off: its dry input (the sum of
@@ -98,6 +117,18 @@ impl Kind {
             Kind::Limiter => "A brickwall limiter with look-ahead (mixing-core Limiter).",
             Kind::Filter => {
                 "One control from low-pass through neutral (the sound unchanged) to high-pass, and Edge (mixing-core DjFilter)."
+            }
+            Kind::Pads => {
+                "Sampler pads: 32 one-shot sounds at the engine's rate; a hit starts at once, or on the first frame of the desk's next snapped beat."
+            }
+            Kind::Drums => {
+                "The drum machine: 16 steps by 4 rows of one-shot sounds, each step on its frame of the desk's clock, every second one late by the swing."
+            }
+            Kind::Synth => {
+                "The synth: 8 notes at once from band-limited wave tables (no harmonic above the Nyquist limit), a linear envelope (signal-core's adsr law) and a low-pass (mixing-core DjFilter)."
+            }
+            Kind::Fx => {
+                "The effects unit: echo, reverb or flanger, its time in beats of the desk's tempo (the output's tempo), an amount and engage; out and at rest it passes its input (mixing-core FxUnit)."
             }
         }
     }
@@ -171,6 +202,66 @@ pub enum Control {
     Edge,
     /// Deck: moves the place by this many track frames, counted from where it is at the jump.
     Shift,
+    /// Deck: 1 keeps the track's key whatever its tempo (Keep key), 0 the plain speed change.
+    Keep,
+    /// Deck: the loop's start, in track frames.
+    LoopIn,
+    /// Deck: the loop's end, in track frames.
+    LoopOut,
+    /// Deck: 1 loops between the loop's start and end, 0 plays on.
+    Loop,
+    /// The desk's tempo in beats a minute (the output block holds the desk's clock).
+    Tempo,
+    /// The desk's place in beats at the frame the message lands on.
+    Beat,
+    /// Pads: plays sound `value` (-1: none).
+    Hit,
+    /// Pads: the beats a hit waits for (0: at once).
+    Snap,
+    /// Drums: row 1's steps as a 16-bit mask.
+    Steps1,
+    /// Drums: row 2's steps as a 16-bit mask.
+    Steps2,
+    /// Drums: row 3's steps as a 16-bit mask.
+    Steps3,
+    /// Drums: row 4's steps as a 16-bit mask.
+    Steps4,
+    /// Drums: how late every second step comes (0 none, 1 a third of a step).
+    Swing,
+    /// Drums: the rows that are muted, a 4-bit mask.
+    Mute,
+    /// Drums: 1 plays row 2 on every step.
+    Fill,
+    /// Synth: starts a note at this frequency in Hz (0: none).
+    NoteOn,
+    /// Synth: lets go of the note at this frequency in Hz (0: every note).
+    NoteOff,
+    /// Synth: 0 sine, 1 saw, 2 square, 3 triangle.
+    Wave,
+    /// Synth: the envelope's attack in seconds.
+    Attack,
+    /// Synth: the envelope's decay in seconds.
+    Decay,
+    /// Synth: the envelope's sustain level.
+    Sustain,
+    /// Synth: the envelope's release in seconds.
+    Release,
+    /// 1 sends the block's output to the cue mix (the headphones), 0 not; glides.
+    Cue,
+    /// Output: the headphones hear the cue mix at 0, the master at 1 (smooth crossfader law).
+    Blend,
+    /// Output: the headphones' level (linear).
+    Phones,
+    /// Output: 0 the master in stereo on channels 1 and 2; 1 Split, the master in mono on 1 and the headphones in mono on 2.
+    Route,
+    /// Effects unit: 0 echo, 1 reverb, 2 flanger.
+    Effect,
+    /// Effects unit: the effect's time in beats of the desk's tempo.
+    Beats,
+    /// Effects unit: the amount, 0 to 1.
+    Amount,
+    /// Effects unit: 1 brings the effect in, 0 takes it out (its repeats or tail ring out).
+    Engage,
 }
 
 const ALL_KINDS: &[Kind] = &Kind::ALL;
@@ -182,7 +273,19 @@ const ADDABLE: &[Kind] = &[
     Kind::Crossfader,
     Kind::Limiter,
     Kind::Filter,
+    Kind::Pads,
+    Kind::Drums,
+    Kind::Synth,
+    Kind::Fx,
 ];
+/// The kinds with a level of their own.
+const LEVELLED: &[Kind] = &[Kind::Tone, Kind::Pads, Kind::Drums, Kind::Synth];
+/// The kinds with a DJ filter.
+const FILTERED: &[Kind] = &[Kind::Filter, Kind::Synth];
+/// The longest attack, decay or release of the synth's envelope, in seconds.
+pub const MAX_ENVELOPE_SECONDS: f64 = 4.0;
+/// The shortest: the glide time, so that no note starts or stops with a click.
+pub const MIN_ENVELOPE_SECONDS: f64 = mixing_core::RAMP_SECONDS;
 /// The kinds that pass their dry input when off.
 const EFFECTS: &[Kind] = &[
     Kind::Gain,
@@ -190,7 +293,9 @@ const EFFECTS: &[Kind] = &[
     Kind::Crossfader,
     Kind::Limiter,
     Kind::Filter,
+    Kind::Fx,
 ];
+const OUTPUT: &[Kind] = &[Kind::Output];
 const WITH_INPUTS: &[Kind] = &[
     Kind::Output,
     Kind::Gain,
@@ -198,6 +303,7 @@ const WITH_INPUTS: &[Kind] = &[
     Kind::Crossfader,
     Kind::Limiter,
     Kind::Filter,
+    Kind::Fx,
 ];
 
 /// The highest block id any input may name (the engine holds at most 64 blocks).
@@ -206,9 +312,16 @@ pub const MAX_BLOCK_ID: f64 = 63.0;
 /// The largest play position, in frames (mixing-core's `MAX_POSITION`, 2^48).
 pub const MAX_SEEK: f64 = mixing_core::MAX_POSITION;
 
+/// The slowest desk tempo, in beats a minute.
+pub const MIN_TEMPO: f64 = 20.0;
+/// The fastest desk tempo, in beats a minute.
+pub const MAX_TEMPO: f64 = 300.0;
+/// The largest desk place either way, in beats (2^30: more than 400 days at 300 beats a minute).
+pub const MAX_BEAT: f64 = 1_073_741_824.0;
+
 impl Control {
     /// Every control, in id order.
-    pub const ALL: [Control; 23] = [
+    pub const ALL: [Control; 53] = [
         Control::Present,
         Control::On,
         Control::InA,
@@ -232,6 +345,36 @@ impl Control {
         Control::Filter,
         Control::Edge,
         Control::Shift,
+        Control::Keep,
+        Control::LoopIn,
+        Control::LoopOut,
+        Control::Loop,
+        Control::Tempo,
+        Control::Beat,
+        Control::Hit,
+        Control::Snap,
+        Control::Steps1,
+        Control::Steps2,
+        Control::Steps3,
+        Control::Steps4,
+        Control::Swing,
+        Control::Mute,
+        Control::Fill,
+        Control::NoteOn,
+        Control::NoteOff,
+        Control::Wave,
+        Control::Attack,
+        Control::Decay,
+        Control::Sustain,
+        Control::Release,
+        Control::Cue,
+        Control::Blend,
+        Control::Phones,
+        Control::Route,
+        Control::Effect,
+        Control::Beats,
+        Control::Amount,
+        Control::Engage,
     ];
 
     /// The control's number in a message.
@@ -264,7 +407,23 @@ impl Control {
         let tone: &'static [Kind] = &[Kind::Tone];
         let split: &'static [Kind] = &[Kind::Split];
         let xf: &'static [Kind] = &[Kind::Crossfader];
-        let filter: &'static [Kind] = &[Kind::Filter];
+        let pads: &'static [Kind] = &[Kind::Pads];
+        let drums: &'static [Kind] = &[Kind::Drums];
+        let synth: &'static [Kind] = &[Kind::Synth];
+        let output: &'static [Kind] = &[Kind::Output];
+        let steps = |name, doc| s(name, 0.0, 65_535.0, 0.0, true, drums, doc);
+        let seconds = |name, default, doc| {
+            s(
+                name,
+                MIN_ENVELOPE_SECONDS,
+                MAX_ENVELOPE_SECONDS,
+                default,
+                false,
+                synth,
+                doc,
+            )
+        };
+        let fx: &'static [Kind] = &[Kind::Fx];
         match self {
             Control::Present => s(
                 "present",
@@ -308,8 +467,8 @@ impl Control {
                 1.0,
                 0.5,
                 false,
-                tone,
-                "Tone level, linear; glides.",
+                LEVELLED,
+                "The level of a tone, pads, drum machine or synth, linear; glides.",
             ),
             Control::Freq => s(
                 "freq",
@@ -345,7 +504,7 @@ impl Control {
                 0.0,
                 false,
                 deck,
-                "Jump to this position in track frames; a playing deck fades out, jumps and fades in.",
+                "Jump to this position in track frames. A sounding deck lands on the message's frame with this place at full level: it fades out from two glides (10 ms) before, switches one glide before to one glide of track short of the place, and fades in. Sent later than that, or for frame 0 (at once), it lands two glides after it arrives, the place still at full level.",
             ),
             Control::Interp => s(
                 "interp",
@@ -452,7 +611,7 @@ impl Control {
                 1.0,
                 0.0,
                 false,
-                filter,
+                FILTERED,
                 "Below 0 a low-pass, down to 20 Hz at -1; above 0 a high-pass, up to 20 kHz (at most 0.45 of the sample rate) at 1; even in pitch. At 0 the sound passes unchanged. Glides.",
             ),
             Control::Edge => s(
@@ -461,7 +620,7 @@ impl Control {
                 1.0,
                 0.0,
                 false,
-                filter,
+                FILTERED,
                 "Resonance at the cutoff: 0 none (Q 0.71), 1 the most (Q 4). Glides.",
             ),
             Control::Shift => s(
@@ -471,7 +630,245 @@ impl Control {
                 0.0,
                 false,
                 deck,
-                "Move the place by this many track frames (negative: back), counted from where it is at the jump, so the move does not depend on when the message lands; a playing deck fades out, jumps and fades in. The place stops at the start of the track.",
+                "Move the place by this many track frames (negative: back), counted from where it is at the jump, so the move does not depend on when the message lands; a sounding deck lands on the message's frame as a seek does (two glides after it arrives when sent later), playing from there what it would have played, moved. The place stops at the start of the track.",
+            ),
+            Control::Keep => s(
+                "keep",
+                0.0,
+                1.0,
+                0.0,
+                true,
+                deck,
+                "1 keeps the track's key whatever its tempo (Keep key, mixing-core KeyLock, from 0.5 to 2 times the speed, forwards); 0 the plain speed change, whose pitch moves with the tempo. A start or a jump plays the plain speed change while the stage runs through its start delay (2048 frames), then crossfades to the kept key over 5 ms; a tempo change reaches the stage up to 6656 frames later, and the deck then steers the stage (the rate plus what it owes, made up over about a second) so that its place meets a plain deck's. Backwards, stopped and outside 0.5 to 2 the deck crossfades to the plain speed change.",
+            ),
+            Control::LoopIn => s(
+                "loop_in",
+                0.0,
+                MAX_SEEK,
+                0.0,
+                false,
+                deck,
+                "The loop's start, in track frames (any fraction).",
+            ),
+            Control::LoopOut => s(
+                "loop_out",
+                0.0,
+                MAX_SEEK,
+                0.0,
+                false,
+                deck,
+                "The loop's end, in track frames (any fraction): the loop is loop_out minus loop_in long.",
+            ),
+            Control::Loop => s(
+                "loop",
+                0.0,
+                1.0,
+                0.0,
+                true,
+                deck,
+                "1 loops while loop_out is past loop_in: the place goes back by whole loop lengths instead of passing loop_out (backwards: loop_in), through a 5 ms crossfade that ends exactly there, so the loop repeats with no gap, exact to the sample. With Keep key the stage's source loops; a change that the stage has already read past hands the deck to the plain speed change for a moment, so it is heard at once.",
+            ),
+            Control::Tempo => s(
+                "tempo",
+                MIN_TEMPO,
+                MAX_TEMPO,
+                120.0,
+                false,
+                output,
+                "The desk's tempo in beats a minute, from the frame it lands on; the place in the beat goes on from where it was. The drum machine's steps and the pads' snap keep time with it.",
+            ),
+            Control::Beat => s(
+                "beat",
+                -MAX_BEAT,
+                MAX_BEAT,
+                0.0,
+                false,
+                output,
+                "The desk's place in beats at the message's frame (send it with a frame ahead to line the desk up with a deck exactly). One that arrives after its frame has passed counts on from that frame at the desk's tempo, so the place is still right; a frame of 0 means at once. The output's reading gives the place in its fourth number.",
+            ),
+            Control::Hit => s(
+                "hit",
+                -1.0,
+                31.0,
+                -1.0,
+                true,
+                pads,
+                "Plays sound `value` from its start: at once, or with Snap on the first frame of the desk's next snapped beat. A sound of the same number that still plays fades out over 5 ms as the new one starts. -1 plays nothing.",
+            ),
+            Control::Snap => s(
+                "snap",
+                0.0,
+                4.0,
+                0.0,
+                false,
+                pads,
+                "The grid in beats that a hit waits for (0.25 a sixteenth, 1 a beat, 4 a bar); 0 plays a hit at once.",
+            ),
+            Control::Steps1 => steps(
+                "steps_1",
+                "Row 1's steps as a 16-bit mask: bit i plays step i + 1 with sound 0.",
+            ),
+            Control::Steps2 => steps(
+                "steps_2",
+                "Row 2's steps as a 16-bit mask: bit i plays step i + 1 with sound 1.",
+            ),
+            Control::Steps3 => steps(
+                "steps_3",
+                "Row 3's steps as a 16-bit mask: bit i plays step i + 1 with sound 2.",
+            ),
+            Control::Steps4 => steps(
+                "steps_4",
+                "Row 4's steps as a 16-bit mask: bit i plays step i + 1 with sound 3.",
+            ),
+            Control::Swing => s(
+                "swing",
+                0.0,
+                1.0,
+                0.0,
+                false,
+                drums,
+                "Every second step comes late by this share of a third of a step (1: a triplet feel). Step k plays at beat k/4, plus swing/12 for odd k, on the desk's clock.",
+            ),
+            Control::Mute => s(
+                "mute",
+                0.0,
+                15.0,
+                0.0,
+                true,
+                drums,
+                "The muted rows as a 4-bit mask: bit r mutes row r + 1.",
+            ),
+            Control::Fill => s(
+                "fill",
+                0.0,
+                1.0,
+                0.0,
+                true,
+                drums,
+                "1 plays row 2 on every step (a fill) until it is set back to 0.",
+            ),
+            Control::NoteOn => s(
+                "note_on",
+                0.0,
+                20_000.0,
+                0.0,
+                false,
+                synth,
+                "Starts a note at this frequency in Hz (a note is known by its frequency). With 8 notes sounding, the oldest note let go fades out over 5 ms, a held one only when all 8 are held. 0 starts nothing.",
+            ),
+            Control::NoteOff => s(
+                "note_off",
+                0.0,
+                20_000.0,
+                0.0,
+                false,
+                synth,
+                "Lets go of the note at this frequency in Hz: it goes into its release. 0 lets go of every note.",
+            ),
+            Control::Wave => s(
+                "wave",
+                0.0,
+                3.0,
+                1.0,
+                true,
+                synth,
+                "0 sine, 1 saw, 2 square, 3 triangle; a change crossfades over 5 ms.",
+            ),
+            Control::Attack => seconds(
+                "attack",
+                0.01,
+                "Seconds a note takes to rise to full (a straight line, signal-core's adsr law). A note rising as it changes goes on from where it is, at the new time's slope.",
+            ),
+            Control::Decay => seconds(
+                "decay",
+                0.3,
+                "Seconds a held note then takes to fall to the sustain level (a straight line). A note falling as it changes goes on from where it is, at the new time's slope.",
+            ),
+            Control::Sustain => s(
+                "sustain",
+                0.0,
+                1.0,
+                0.6,
+                false,
+                synth,
+                "The level a held note stays at, 0 to 1; a change glides over 5 ms.",
+            ),
+            Control::Release => seconds(
+                "release",
+                0.3,
+                "Seconds a note takes to fall to silence once let go (a straight line from where it is). A note in its release as it changes goes on from where it is, at the new time's slope.",
+            ),
+            Control::Cue => s(
+                "cue",
+                0.0,
+                1.0,
+                0.0,
+                true,
+                ADDABLE,
+                "1 sends the block's output to the cue mix, which the headphones hear (a channel's Cue switch: give it the block after Gain, before the Level fader); glides. The send follows the block's on/off glide, so a block switched off, added or removed sends nothing, and it never changes the block's own output.",
+            ),
+            Control::Blend => s(
+                "blend",
+                0.0,
+                1.0,
+                0.0,
+                false,
+                OUTPUT,
+                "What the headphones hear: 0 the cue mix only, 1 the master only, between them mixing-core's smooth crossfader law (each at -3 dB in the middle); glides. The cue mix is delayed as the master is by the limiter nearest the output (its look-ahead, by its on/off glide), so a block cued before that limiter is heard in line with itself in the master at every blend.",
+            ),
+            Control::Phones => s(
+                "phones",
+                0.0,
+                4.0,
+                1.0,
+                false,
+                OUTPUT,
+                "The headphones' level, linear (1 leaves them as the blend gives them, 4 is +12 dB); glides. Then the headphones' own limiter (the master's ceiling and look-ahead) keeps every sample of theirs under full scale.",
+            ),
+            Control::Route => s(
+                "route",
+                0.0,
+                1.0,
+                0.0,
+                true,
+                OUTPUT,
+                "Channels 1 and 2 of the output: 0 the master in stereo, as without headphones; 1 Split, for a DJ split cable or one ear each: the master summed to mono on channel 1, the headphones summed to mono on channel 2. A change crossfades over the glide. Channels 3 and 4 always carry the headphones in stereo (a four-channel output, or a second device).",
+            ),
+            Control::Effect => s(
+                "effect",
+                0.0,
+                2.0,
+                0.0,
+                true,
+                fx,
+                "0 echo, 1 reverb, 2 flanger. The effect chosen takes the present time and amount; the one before goes out, and an echo's repeats or a reverb's tail ring out.",
+            ),
+            Control::Beats => s(
+                "beats",
+                mixing_core::FX_MIN_BEATS,
+                mixing_core::FX_MAX_BEATS,
+                0.5,
+                false,
+                fx,
+                "The effect's time in beats of the desk's tempo (1/16 to 2): the echo's delay, a quarter of the reverb's tail and of the flanger's sweep.",
+            ),
+            Control::Amount => s(
+                "amount",
+                0.0,
+                1.0,
+                0.5,
+                false,
+                fx,
+                "The amount, 0 to 1: the echo's level and feedback (0.6 at 1), the reverb's level, the flanger's mix and feedback; glides.",
+            ),
+            Control::Engage => s(
+                "engage",
+                0.0,
+                1.0,
+                0.0,
+                true,
+                fx,
+                "1 brings the effect in, 0 takes it out (the default, so an effects unit added changes nothing); what enters it glides over 5 ms, and an echo's repeats or a reverb's tail ring out. Out and at rest, the block passes its input bit for bit.",
             ),
         }
     }
@@ -505,7 +902,7 @@ mod tests {
         for (i, k) in Kind::ALL.iter().enumerate() {
             assert_eq!(Kind::from_id(i as u32), Some(*k));
         }
-        assert_eq!(Control::from_id(23), None);
+        assert_eq!(Control::from_id(Control::ALL.len() as u32), None);
         assert_eq!(Control::from_name("nope"), None);
     }
 
@@ -527,5 +924,26 @@ mod tests {
         assert!(Control::Filter.accepts(-1.0) && !Control::Filter.accepts(1.5));
         assert!(Control::Edge.applies_to(Kind::Filter) && !Control::Edge.applies_to(Kind::Split));
         assert!(Kind::Filter.off_is_dry() && Kind::Filter.sums_inputs());
+        for k in [Kind::Pads, Kind::Drums, Kind::Synth] {
+            assert!(k.is_source() && !k.off_is_dry() && Control::Present.applies_to(k));
+            assert!(Control::Level.applies_to(k) && !Control::InA.applies_to(k));
+        }
+        assert!(Control::Tempo.applies_to(Kind::Output) && !Control::Tempo.applies_to(Kind::Deck));
+        assert!(
+            Control::Hit.accepts(-1.0) && Control::Hit.accepts(31.0) && !Control::Hit.accepts(32.0)
+        );
+        assert!(Control::Steps1.accepts(65_535.0) && !Control::Steps1.accepts(65_536.0));
+        assert!(Control::Filter.applies_to(Kind::Synth) && !Control::Attack.accepts(0.001));
+        assert!(Control::Cue.applies_to(Kind::Gain) && Control::Cue.applies_to(Kind::Deck));
+        assert!(!Control::Cue.applies_to(Kind::Output) && !Control::Cue.accepts(0.5));
+        for c in [Control::Blend, Control::Phones, Control::Route] {
+            assert!(c.applies_to(Kind::Output) && !c.applies_to(Kind::Gain));
+        }
+        assert!(Control::Route.accepts(1.0) && !Control::Route.accepts(2.0));
+        assert!(
+            Kind::Fx.off_is_dry() && Kind::Fx.sums_inputs() && Control::Start.applies_to(Kind::Fx)
+        );
+        assert!(Control::Effect.accepts(2.0) && !Control::Effect.accepts(1.5));
+        assert!(Control::Beats.accepts(0.75) && !Control::Beats.accepts(3.0));
     }
 }

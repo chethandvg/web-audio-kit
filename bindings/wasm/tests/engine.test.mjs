@@ -3,6 +3,7 @@
 //
 // The WebAssembly module and the page's tables agree with the engine.
 import assert from 'node:assert/strict';
+import { readFileSync, readdirSync } from 'node:fs';
 import { test } from 'node:test';
 import { BLOCK, CHUNK_SAMPLES, CONTROLS, DEFAULT_LIMITS, GLIDE_SECONDS, KINDS, READING_STRIDE } from '../js/table.js';
 import { Engine, pcm16, quantize, toEvent } from '../js/host.js';
@@ -23,7 +24,7 @@ test('the table agrees with the engine', () => {
   assert.equal(x.eng_readings_len(), 1 + READING_STRIDE * x.eng_blocks());
   // The layout: the output, then each kind as many times as the limits say.
   const want = ['output'];
-  for (const [kind, key] of [['deck', 'decks'], ['tone', 'tones'], ['gain', 'gains'], ['split', 'splits'], ['crossfader', 'crossfaders'], ['limiter', 'limiters'], ['filter', 'filters']]) {
+  for (const [kind, key] of [['deck', 'decks'], ['tone', 'tones'], ['gain', 'gains'], ['split', 'splits'], ['crossfader', 'crossfaders'], ['limiter', 'limiters'], ['filter', 'filters'], ['pads', 'pads'], ['drums', 'drums'], ['synth', 'synths'], ['fx', 'fx']]) {
     for (let i = 0; i < DEFAULT_LIMITS[key]; i++) want.push(kind);
   }
   assert.deepEqual(e.layout, want);
@@ -40,6 +41,23 @@ test('the table agrees with the engine', () => {
   }
   assert.deepEqual(toEvent({ block: 3, control: 'rate', value: 1.08 }), [0, 3, CONTROLS.rate.id, 1.08]);
   assert.throws(() => toEvent({ block: 3, control: 'speed', value: 1 }), /unknown control/);
+});
+
+test("each message script's description names its blocks where the default limits lay them out", () => {
+  const { layout } = instance(48000, DEFAULT_LIMITS);
+  const KIND = { output: 'output', decks: 'deck', tones: 'tone', gains: 'gain', splits: 'split', crossfaders: 'crossfader', limiters: 'limiter', filters: 'filter', pads: 'pads', 'drum machine': 'drums', synth: 'synth', 'effects units': 'fx' };
+  const dir = new URL('../../../tests/scripts/', import.meta.url);
+  for (const name of readdirSync(dir).filter((f) => f.endsWith('.json'))) {
+    const { description, messages } = JSON.parse(readFileSync(new URL(name, dir), 'utf8'));
+    // "Default limits: 0 output, 5-6 tones, ...": each range is the whole run of its kind
+    for (const [, from, to = from, words] of (description.match(/Default limits: ([^.]*)/)?.[1] ?? '').matchAll(/(\d+)(?:-(\d+))? ([a-z ]+)/g)) {
+      const [a, b, kind] = [+from, +to, KIND[words.trim()]];
+      assert.ok(kind, `${name}: "${words}" is no kind`);
+      assert.ok(layout.slice(a, b + 1).every((k) => k === kind) && layout[a - 1] !== kind && layout[b + 1] !== kind, `${name}: ${from}-${to} ${words}, but the default limits put ${kind} at ${layout.flatMap((k, i) => (k === kind ? [i] : [])).join(', ')}`);
+    }
+    // "(block 27)": a block it names is one its messages use
+    for (const [, n] of description.matchAll(/block (\d+)/g)) assert.ok(messages.some((m) => m.block === +n), `${name}: names block ${n}, which no message uses`);
+  }
 });
 
 test('the page rounds to 16 bits exactly as the engine does', () => {
@@ -103,4 +121,42 @@ test('the host gives each band\'s level over all readings since the last take, s
   port.onmessage({ data: { type: 'r', v: reading([0.3, 0, 0]), refused: 0, rejected: 0 } });
   assert.equal(engine.peak(1), 0, 'the peak takes first');
   assert.equal(engine.mean(1).low, 0.3, 'and the mean is the one from that take: the next reading alone');
+});
+
+test('Keep key in the WebAssembly build: a tone keeps its pitch at 8 % faster and slower (within 0.5 cent); the plain speed change moves it by the rate', () => {
+  const SR = 48000;
+  const id = (name) => CONTROLS[name].id;
+  /** The frequency of the left channel of interleaved `x` over frames [from, to), from its rising zero crossings. */
+  const frequency = (x, from, to) => {
+    const at = [];
+    for (let i = from + 1; i < to; i++) if (x[2 * i - 2] < 0 && x[2 * i] >= 0) at.push(i - 1 + x[2 * i - 2] / (x[2 * i - 2] - x[2 * i]));
+    return ((at.length - 1) / (at.at(-1) - at[0])) * SR;
+  };
+  for (const [rate, keep] of [[1.08, 1], [0.92, 1], [1.08, 0]]) {
+    const e = instance(SR, DEFAULT_LIMITS);
+    const x = e.x;
+    const deck = e.layout.indexOf('deck');
+    const frames = 4 * SR;
+    assert.equal(x.eng_load(deck, frames, 2, SR), 1);
+    const per = CHUNK_SAMPLES / 2;
+    for (let s = 0; s < frames; s += per) {
+      const n = Math.min(per, frames - s);
+      const pcm = new Int16Array(x.memory.buffer, x.eng_chunk_ptr(), 2 * n);
+      for (let i = 0; i < n; i++) pcm[2 * i] = pcm[2 * i + 1] = quantize(0.5 * Math.sin((2 * Math.PI * 440 * (s + i)) / SR));
+      assert.equal(x.eng_append(deck, n), 1);
+    }
+    e.send([
+      { block: deck, control: id('present'), value: 1 },
+      { block: 0, control: id('in_a'), value: deck },
+      { block: deck, control: id('rate'), value: rate },
+      { block: deck, control: id('keep'), value: keep },
+      { block: deck, control: id('play'), value: 1 },
+    ]);
+    const out = e.render(128 * 600);
+    const f = frequency(out, 24000, 76000);
+    const cents = 1200 * Math.log2(f / 440);
+    console.log(`rate ${rate}, keep ${keep}: ${f.toFixed(4)} Hz (${cents.toFixed(3)} cents)`);
+    assert.ok(Math.abs(cents - (keep ? 0 : 1200 * Math.log2(rate))) < 0.5, `${f} Hz`);
+    assert.equal(e.rejected + x.eng_refused(), 0);
+  }
 });

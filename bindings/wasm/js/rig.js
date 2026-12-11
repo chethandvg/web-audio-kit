@@ -9,7 +9,8 @@
 // - a block is switched off (it then passes its inputs, or silence for a
 //   source), and one glide later its readers take those instead and it is removed.
 // Each batch is sent with frames relative to its arrival, so its own timing
-// holds whatever the delay between page and audio thread. The host lands a
+// holds whatever the delay between page and audio thread (or, given `at`, for
+// an engine frame the page has chosen: commit). The host lands a
 // batch no earlier than the messages still queued for the blocks it names, so
 // operations sent at once take effect in the order they were sent (a removal's
 // rewiring one glide later comes before what follows it), and the engine ends
@@ -84,9 +85,12 @@ export class Rig {
 
   /**
    * Sends a batch and records it.
-   * @param {import('./host.js').Message[]} batch Frames relative to the batch's arrival.
+   * @param {import('./host.js').Message[]} batch Frames relative to the batch's arrival, or with `at` to that frame.
+   * @param {{ at?: number }} [options] `at`: the batch lands on this engine frame (each message on `at` plus its
+   *   own frame), for a change that must come with an event the page has put on an exact frame (a deck's loop
+   *   left with a jump that lands there). A relative batch sent later for the same blocks still lands after it.
    */
-  commit(batch) {
+  commit(batch, { at } = {}) {
     for (const m of batch) {
       const b = this.blocks[m.block];
       if (m.control === 'present') {
@@ -94,7 +98,8 @@ export class Rig {
         b.controls = {};
       } else if (m.control !== 'start') b.controls[m.control] = m.value; // `start` holds only while it fades in
     }
-    this.engine.send(batch, { relative: true });
+    if (at === undefined) this.engine.send(batch, { relative: true });
+    else this.engine.send(batch.map((m) => ({ ...m, frame: at + (m.frame ?? 0) })));
     return batch;
   }
 

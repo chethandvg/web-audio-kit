@@ -91,8 +91,14 @@ try {
         await step('suspend', 'wak.suspend()');
         await step('offlineRig', 'wak.offline("two-deck")', 300000);
         await step('offlineClicks', 'wak.offline("no-click")', 300000);
+        await step('offlineLoop', 'wak.offline("loop-cue")', 300000);
+        await step('offlineBeats', 'wak.offline("beats")', 300000);
+        await step('players', 'wak.players()');
+        await step('offlineCue', 'wak.offline("cue")', 300000);
+        await step('routeMix', 'wak.routeMix()');
+        await step('offlineFx', 'wak.offline("fx")', 300000);
         await step('stall', 'wak.stall(40, 3)');
-        await step('bench', 'wak.bench(2000)');
+        await step('bench', 'wak.bench(3000)', 300000);
       }
     } catch (err) {
       r.errors.push(String(err.message).split('\n')[0]);
@@ -133,13 +139,36 @@ function judge(name, r) {
     check(`${name}: a 5-minute ALAC track decodes in a worker, the page never blocked 300 ms`, ok(a) && a.via === 'alac reader' && a.same && a.longestPauseMs < 300, a);
   }
   check(`${name}: a suspended context asks for a tap and starts again`, ok(s.suspend) && s.suspend.asked && s.suspend.resumed, s.suspend);
-  for (const key of ['offlineRig', 'offlineClicks']) {
+  for (const [key, script, channels] of [['offlineRig', 'two-deck', 2], ['offlineClicks', 'no-click', 2], ['offlineLoop', 'loop-cue', 2], ['offlineBeats', 'beats', 2], ['offlineCue', 'cue', 4], ['offlineFx', 'fx', 2]]) {
     const o = s[key];
-    check(`${name}: ${key === 'offlineRig' ? 'two-deck' : 'no-click'} script in OfflineAudioContext equals the native render within 1e-6`, ok(o) && o.answerSamples === o.samples && o.maxAbs <= 1e-6 && o.refused === 0, o && { maxAbs: o.maxAbs, differ: o.differ, samples: o.samples, refused: o.refused });
-    check(`${name}: ${key === 'offlineRig' ? 'two-deck' : 'no-click'} script: no click at any message`, ok(o) && o.clicks.over === 0, o?.clicks);
+    check(`${name}: ${script} script in OfflineAudioContext equals the native render within 1e-6 on all ${channels} channels`, ok(o) && o.channels === channels && o.answerSamples === o.samples && o.maxAbs <= 1e-6 && o.refused === 0, o && { channels: o.channels, maxAbs: o.maxAbs, differ: o.differ, samples: o.samples, refused: o.refused });
+    check(`${name}: ${script} script: no click at any message`, ok(o) && o.clicks.over === 0, o?.clicks);
   }
+  const p = s.players;
+  check(`${name}: built-in sounds load into the pads and the drum machine through the host`, ok(p) && p.loads.every(Boolean) && p.refused === 0 && p.rejected === 0, p && { loads: p.loads, refused: p.refused, rejected: p.rejected });
+  check(`${name}: a pad hit snapped to the beat begins on the first frame of that beat, on the audio thread`, ok(p) && p.onBeat && p.started > 0, p && { started: p.started, beat: p.beat });
+  check(`${name}: the drum machine steps through the bar and sounds, the synth sounds`, ok(p) && p.steps.length >= 12 && p.drumLevel > 0 && p.delays.every((d) => d.moved), p && { steps: p.steps, drumLevel: p.drumLevel, synthLevel: p.synthLevel });
+  // The readings say which context frame is engine frame 0, so a note's first sample has a time on the context's
+  // clock. The page's clock (currentTime) moves a block (128 frames) at a time, so a time is known to a block:
+  // the note begins no earlier than the block the page was at when it sent it, and is heard no earlier than that.
+  const block = 3; // ms: a block of 128 frames lasts 2.67 ms at 48 kHz, 2.9 ms at 44.1 kHz
+  check(`${name}: the readings name the context's frame of engine frame 0; a note begins within 50 ms of being sent and is heard no earlier (to a block)`, ok(p) && p.delays.every((d) => Number.isInteger(d.origin) && d.origin >= 0 && d.engineMs >= 0 && d.engineMs < 50 && d.speakerMs >= d.engineMs - block), p && p.delays);
+  if (ok(p)) console.log(`      note to first sample ${p.delays.map((d) => d.engineMs.toFixed(1)).join(', ')} ms; to the speaker as reported (${p.delays[0].via}) ${p.delays.map((d) => d.speakerMs.toFixed(1)).join(', ')} ms`);
+  check(`${name}: a two-channel route takes channels 1 and 2 only, also where a destination would mix four into two`, ok(s.routeMix) && s.routeMix.every((x) => Math.abs(x.out[0] - 0.1) < 1e-6 && Math.abs(x.out[1] - 0.2) < 1e-6), s.routeMix);
+  // The effects (echo, reverb, flanger) use only + - * /, floor, sqrt and mixing-core's own exp2: the same bits on both sides.
+  check(`${name}: fx script (an effects unit engaged, switched between echo, reverb and flanger, the desk's tempo changed) equals the native render bit for bit`, ok(s.offlineFx) && s.offlineFx.differ === 0 && s.offlineFx.answerSamples === s.offlineFx.samples, s.offlineFx && { differ: s.offlineFx.differ, maxAbs: s.offlineFx.maxAbs });
   check(`${name}: the watch sees 3 injected 40 ms stalls`, ok(s.stall) && s.stall.late >= 3, s.stall && { late: s.stall.late, maxLateMs: s.stall.maxLateMs });
-  check(`${name}: one full two-deck block fits the 2.67 ms budget on the audio thread`, ok(s.bench) && s.bench.worklet.usPerBlock < s.bench.budgetUs, s.bench);
+  check(`${name}: one full two-deck block with an effects unit running its reverb fits the 2.67 ms budget on the audio thread`, ok(s.bench) && s.bench.worklet.usPerBlock < s.bench.budgetUs, s.bench);
+  // Four decks with Keep key, playing, all jumping every 2 s, and jumping with the tempo moved every block:
+  // on the audio thread the mean block takes under a quarter of the budget. Its clock may step by 1 ms,
+  // so its largest block cannot be shown under the budget. The page's own instance times each block: where
+  // its clock is finer than 0.5 ms (Chromium: 0.1 ms) the 99th percentile plus the clock's step must stay
+  // under the budget; a coarser clock (Firefox: 1 ms, so a reading of 2 ms may be up to 3) is reported only.
+  // The largest blocks are reported, each known only to its clock's step.
+  const rigs4 = ['keep4', 'jump4', 'ride4'];
+  const page4 = ['pageKeep4', 'pageJump4', 'pageRide4'];
+  const tail = (k) => s.bench[k].stepUs >= 500 || s.bench[k].p99Us + s.bench[k].stepUs < s.bench.budgetUs;
+  check(`${name}: four key-kept decks (playing, jumping, jumping with the tempo moved every block): the mean block under a quarter of the budget on the audio thread; where the page's clock is finer than 0.5 ms, the 99th percentile plus its step under the budget`, ok(s.bench) && rigs4.every((k) => s.bench[k].usPerBlock < s.bench.budgetUs / 4) && page4.every(tail), s.bench && Object.fromEntries([...rigs4, ...page4].map((k) => [k, s.bench[k]])));
   check(`${name}: no page errors`, r.errors.length === 0, r.errors.slice(0, 5));
 }
 

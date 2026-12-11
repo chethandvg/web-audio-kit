@@ -7,7 +7,9 @@
 //! mixing-core's exact place and plays what mixing-core's `play` plays).
 
 use signal_core::SplitMix64;
-use web_audio_kit::{Control, Engine, Kind, Limits, Message, TrackInput, test_material, to_pcm};
+use web_audio_kit::{
+    Control, Engine, Kind, Limits, Message, OUTPUTS, TrackInput, kit_sound, test_material, to_pcm,
+};
 
 const SR: u32 = 48_000;
 
@@ -20,7 +22,12 @@ fn small() -> Limits {
         crossfaders: 1,
         limiters: 1,
         filters: 1,
+        pads: 1,
+        drums: 1,
+        synths: 1,
+        fx: 1,
         track_samples: 1 << 20,
+        sound_samples: 1 << 17,
     }
 }
 
@@ -39,6 +46,7 @@ fn random_message(rng: &mut SplitMix64, limits: &Limits, frames: u64) -> Message
         Control::InA | Control::InB => (rng.next_u64() % (blocks as u64 + 1)) as f64 - 1.0,
         Control::Seek => rng.uniform(0.0, 60_000.0),
         Control::Shift => rng.uniform(-60_000.0, 60_000.0),
+        Control::LoopIn | Control::LoopOut => rng.uniform(0.0, 60_000.0),
         Control::Present | Control::On | Control::Play => (rng.next_u64() % 4).min(1) as f64,
         _ if s.whole => (s.min + (rng.next_u64() % (s.max - s.min + 1.0) as u64) as f64).min(s.max),
         _ => rng.uniform(s.min, s.max),
@@ -62,16 +70,35 @@ fn engine_with_tracks(limits: Limits, messages: &[Message]) -> Engine {
             sample_rate: [48_000.0, 44_100.0][k % 2],
         })
         .collect();
-    Engine::with_script(SR, limits, &tracks, messages).unwrap()
+    let mut e = Engine::with_script(SR, limits, &tracks, messages).unwrap();
+    // The pads and the drum machine hold the first four built-in sounds.
+    for kind in [Kind::Pads, Kind::Drums] {
+        for k in 0..limits.count(kind).min(1) * 4 {
+            let pcm = to_pcm(&kit_sound(k, SR).unwrap());
+            let block = limits.first(kind);
+            assert!(e.load_sound(block, k, pcm.len(), 1, f64::from(SR)) && e.append(block, &pcm));
+        }
+    }
+    e
 }
 
-fn render(e: &mut Engine, frames: usize, mut sizes: impl FnMut() -> usize) -> Vec<f32> {
-    let mut out = Vec::with_capacity(2 * frames);
-    while out.len() < 2 * frames {
-        let n = sizes().min(frames - out.len() / 2);
+fn render(e: &mut Engine, frames: usize, sizes: impl FnMut() -> usize) -> Vec<f32> {
+    render_channels(e, frames, 2, sizes)
+}
+
+/// The first `channels` channels of the output (2: the main output; [`OUTPUTS`]: the headphones too), frame by frame.
+fn render_channels(
+    e: &mut Engine,
+    frames: usize,
+    channels: usize,
+    mut sizes: impl FnMut() -> usize,
+) -> Vec<f32> {
+    let mut out = Vec::with_capacity(channels * frames);
+    while out.len() < channels * frames {
+        let n = sizes().min(frames - out.len() / channels);
         e.render(n);
         for i in 0..n {
-            out.extend([e.out[0][i], e.out[1][i]]);
+            out.extend(e.out[..channels].iter().map(|c| c[i]));
         }
     }
     out
@@ -97,8 +124,10 @@ fn random_messages_never_break_the_engine() {
             assert_eq!(b.send(*m), *q);
         }
         sent += queued.iter().filter(|&&q| q).count();
-        let x = render(&mut a, frames, || 128);
-        let y = render(&mut b, frames, || (rng.next_u64() % 128 + 1) as usize);
+        let x = render_channels(&mut a, frames, OUTPUTS, || 128);
+        let y = render_channels(&mut b, frames, OUTPUTS, || {
+            (rng.next_u64() % 128 + 1) as usize
+        });
         assert!(
             x.iter().all(|v| v.is_finite() && v.abs() <= 1.0),
             "run {run}"
@@ -107,9 +136,9 @@ fn random_messages_never_break_the_engine() {
             y.iter().all(|v| v.is_finite() && v.abs() <= 1.0),
             "run {run}"
         );
-        // The same sound in any block size: bit for bit, except that a deck
-        // counts its read positions from the start of each piece it renders,
-        // so a different cut can change the last bit of a deck's sample.
+        // The same sound in any block size, bit for bit: a deck reads through its
+        // own Playhead (mixing-core's render_offset), its loops wrap and its
+        // Keep key stage changes state on exact frames.
         for (p, q) in x.iter().zip(&y) {
             worst = worst.max((p - q).abs());
             differ += usize::from(p.to_bits() != q.to_bits());
@@ -136,7 +165,7 @@ fn random_messages_never_break_the_engine() {
     println!(
         "random block sizes against 128: {differ} of {compared} samples differ, by at most {worst:e}"
     );
-    assert!(worst <= 1e-6);
+    assert_eq!((differ, worst), (0, 0.0));
     assert!(refused > 0 && (refused as usize) < sent);
 }
 

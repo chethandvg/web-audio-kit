@@ -8,15 +8,22 @@
 
 use serde_json::Value;
 use std::path::Path;
-use web_audio_kit::{Control, Engine, Limits, Message, TrackInput, test_material, to_pcm};
+use web_audio_kit::{
+    Control, Engine, Limits, Message, OUTPUTS, SEG_SAMPLES, TrackInput, kit_sound, test_material,
+    to_pcm,
+};
 
 /// A script: a setup plus a list of messages.
 pub struct Script {
     pub sample_rate: u32,
     pub frames: usize,
+    /// Channels of the output rendered and compared: 2 (the main output) or [`OUTPUTS`] (the headphones too).
+    pub channels: usize,
     pub limits: Limits,
     /// Deck block, interleaved stereo 16-bit samples, sample rate.
     pub tracks: Vec<(usize, Vec<i16>, f64)>,
+    /// Block, sound, built-in sound: loaded before the first block.
+    pub sounds: Vec<(usize, usize, usize)>,
     pub messages: Vec<Message>,
 }
 
@@ -30,6 +37,10 @@ pub fn parse(text: &str) -> Result<Script, String> {
     let v: Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
     let sample_rate = uint(&v["sampleRate"], "sampleRate")? as u32;
     let frames = uint(&v["frames"], "frames")? as usize;
+    let channels = v.get("channels").map_or(Ok(2), |c| uint(c, "channels"))? as usize;
+    if channels != 2 && channels != OUTPUTS {
+        return Err(format!("channels must be 2 or {OUTPUTS}"));
+    }
     let mut limits = Limits::DEFAULT;
     if let Some(l) = v.get("limits").and_then(Value::as_object) {
         for (k, n) in l {
@@ -42,7 +53,12 @@ pub fn parse(text: &str) -> Result<Script, String> {
                 "crossfaders" => limits.crossfaders = n,
                 "limiters" => limits.limiters = n,
                 "filters" => limits.filters = n,
+                "pads" => limits.pads = n,
+                "drums" => limits.drums = n,
+                "synths" => limits.synths = n,
+                "fx" => limits.fx = n,
                 "trackSamples" => limits.track_samples = n,
+                "soundSamples" => limits.sound_samples = n,
                 _ => return Err(format!("unknown limit {k}")),
             }
         }
@@ -56,6 +72,14 @@ pub fn parse(text: &str) -> Result<Script, String> {
         }
         let pcm = to_pcm(&test_material(rate, (rate * seconds) as usize));
         tracks.push((uint(&t["block"], "a track's block")? as usize, pcm, rate));
+    }
+    let mut sounds = Vec::new();
+    for t in v["sounds"].as_array().into_iter().flatten() {
+        sounds.push((
+            uint(&t["block"], "a sound's block")? as usize,
+            uint(&t["sound"], "a sound's number")? as usize,
+            uint(&t["kit"], "a sound's kit number")? as usize,
+        ));
     }
     let mut messages = Vec::new();
     for (i, m) in v["messages"]
@@ -80,10 +104,23 @@ pub fn parse(text: &str) -> Result<Script, String> {
     Ok(Script {
         sample_rate,
         frames,
+        channels,
         limits,
         tracks,
+        sounds,
         messages,
     })
+}
+
+/// Loads built-in sound `kit` into sound `sound` of block `block`, in chunks as the page sends them.
+pub fn load_kit(e: &mut Engine, block: usize, sound: usize, kit: usize) -> Result<(), String> {
+    let rate = e.sample_rate();
+    let pcm = to_pcm(&kit_sound(kit, rate).ok_or(format!("no built-in sound {kit}"))?);
+    let ok = e.load_sound(block, sound, pcm.len(), 1, f64::from(rate))
+        && pcm.chunks(SEG_SAMPLES).all(|c| e.append(block, c));
+    ok.then_some(()).ok_or(format!(
+        "sound {kit} does not load into block {block}, sound {sound}"
+    ))
 }
 
 /// Reads and parses a script file.
@@ -115,18 +152,23 @@ impl Script {
                 sample_rate: *rate,
             })
             .collect();
-        Engine::with_script(self.sample_rate, self.limits, &tracks, &self.messages)
+        let mut e = Engine::with_script(self.sample_rate, self.limits, &tracks, &self.messages)?;
+        for &(block, sound, kit) in &self.sounds {
+            load_kit(&mut e, block, sound, kit)?;
+        }
+        Ok(e)
     }
 
-    /// Renders the whole script in blocks whose sizes `sizes` gives, interleaved stereo.
+    /// Renders the whole script in blocks whose sizes `sizes` gives, its channels interleaved.
     pub fn render(&self, mut sizes: impl FnMut() -> usize) -> Result<(Vec<f32>, Engine), String> {
         let mut e = self.engine()?;
-        let mut out = Vec::with_capacity(2 * self.frames);
-        while out.len() < 2 * self.frames {
-            let n = sizes().clamp(1, 128).min(self.frames - out.len() / 2);
+        let ch = self.channels;
+        let mut out = Vec::with_capacity(ch * self.frames);
+        while out.len() < ch * self.frames {
+            let n = sizes().clamp(1, 128).min(self.frames - out.len() / ch);
             e.render(n);
             for i in 0..n {
-                out.extend([e.out[0][i], e.out[1][i]]);
+                out.extend(e.out[..ch].iter().map(|c| c[i]));
             }
         }
         Ok((out, e))
@@ -143,4 +185,25 @@ pub fn largest_jump(x: &[f32], from: usize, to: usize) -> f32 {
         }
     }
     worst
+}
+
+/// The bound around an event at frame `f`, from the sound itself: its largest
+/// step in the steady stretches before and after, plus 2 · its peak / the glide.
+pub fn bound(out: &[f32], f: usize, glide: usize) -> (f32, f32) {
+    let own = largest_jump(out, f.saturating_sub(3000), f.saturating_sub(100)).max(largest_jump(
+        out,
+        f + 3 * glide,
+        f + 3 * glide + 3000,
+    ));
+    let peak = out[2 * f.saturating_sub(3000)..2 * (f + 3 * glide + 3000).min(out.len() / 2)]
+        .iter()
+        .fold(0.0f32, |m, v| m.max(v.abs()));
+    (own, own + 2.0 * peak / glide as f32)
+}
+
+/// The largest jump from 64 frames before an event at frame `f` to 64 after its
+/// glides, then the sound's own step and the bound (see [`bound`]).
+pub fn around(out: &[f32], f: usize, glide: usize) -> (f32, f32, f32) {
+    let (own, limit) = bound(out, f, glide);
+    (largest_jump(out, f - 64, f + 2 * glide + 64), own, limit)
 }

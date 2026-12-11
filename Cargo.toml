@@ -17,14 +17,24 @@ include = ["/src", "/README.md", "/LICENSE", "/NOTICE", "/CHANGELOG.md"]
 # All the sound maths (split, EQ, crossfader, limiter, playhead and interpolation) comes from
 # mixing-core; this crate only hosts it.
 mixing-core = "0.1.0"
+# The built-in sounds' noise and filters, and the envelope's law (Apache-2.0, this project's own).
+signal-core = "0.1.1"
 
 [dev-dependencies]
 # Message scripts are JSON; the examples and tests read them.
 serde_json = "1.0.154"
-# The seeded random numbers of the property tests (as in mixing-core).
-signal-core = "0.1.1"
+# The pitch of every key in the synth's tests (Apache-2.0, this project's own).
+pitch-math = "0.1.2"
+# The spectrum of the synth's waves, to measure their false tones (MIT OR Apache-2.0).
+rustfft = "6.4.1"
 # Counts heap allocations, to check that rendering allocates nothing (MIT OR Apache-2.0).
 allocation-counter = "0.8.1"
+
+# Every engine a test sets up makes a key-keeping stage for each deck (mixing-core's KeyLock, with
+# rustfft) and runs it through its start delay; unoptimised, that made the debug tests several times
+# slower. The dependencies are built optimised in the dev profile too; this crate's own code is not.
+[profile.dev.package."*"]
+opt-level = 3
 
 [lints.rust]
 unsafe_code = "forbid"

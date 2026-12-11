@@ -4,7 +4,7 @@
 // The engine test page: a tone and a deck through a crossfader to the output,
 // with a split and a limiter that can be added, removed and switched off while
 // it plays. `window.wak` holds the hooks the browser tests call (tests/browser/run.mjs).
-import { DEFAULT_LIMITS, Engine, KINDS, Rig, capabilities, compileEngine, decodeFile, engineLimits, outputDelay, readAlac, setOutputOffset, settings, startFromTap, watchSound, askPlayback } from '../js/index.js';
+import { DEFAULT_LIMITS, Engine, KINDS, Rig, capabilities, compileEngine, connectRoute, decodeFile, engineLimits, outputDelay, pcm16, readAlac, setOutputOffset, settings, startFromTap, watchSound, askPlayback } from '../js/index.js';
 import { clicks } from '../tests/measure.mjs';
 import { FIXTURES, FRAMES, sample } from '../tests/fixtures/samples.mjs';
 import { ALAC_FIXTURES, sourcePcm } from '../tests/fixtures/alac-source.mjs';
@@ -355,7 +355,9 @@ wak.suspend = async () => {
 
 /**
  * Renders a message script in an OfflineAudioContext and compares it with the
- * native render (pkg/answers), and measures clicks around each message.
+ * native render (pkg/answers), every channel the script names (2, or 4 with the
+ * headphones: then the engine's node has four channels, as a page with
+ * headphones makes it), and measures clicks around each message on each pair.
  * @param {string} name
  */
 wak.offline = async (name) => {
@@ -367,29 +369,129 @@ wak.offline = async (name) => {
     const ptr = page.eng_material(t.sampleRate, frames);
     return { block: t.block, channels: 2, sampleRate: t.sampleRate, data: new Int16Array(page.memory.buffer, ptr, frames * 2).slice() };
   });
-  const off = new OfflineAudioContext(2, script.frames, script.sampleRate);
-  const e = await Engine.create(off, wasm, { limits: { ...DEFAULT_LIMITS, ...(script.limits ?? {}) }, preload, messages: script.messages });
+  // Built-in sounds for pads and drum machines, made by the engine on the page as natively, rounded to 16 bits as the page sends them.
+  for (const t of script.sounds ?? []) {
+    preload.push({ block: t.block, sound: t.sound, channels: 1, sampleRate: script.sampleRate, data: pcm16([kitSound(page, t.kit, script.sampleRate)]) });
+  }
+  const ch = script.channels ?? 2;
+  const off = new OfflineAudioContext(ch, script.frames, script.sampleRate);
+  const e = await Engine.create(off, wasm, { limits: { ...DEFAULT_LIMITS, ...(script.limits ?? {}) }, preload, messages: script.messages, channels: ch });
+  off.destination.channelInterpretation = 'discrete';
   e.node.connect(off.destination);
   const t = performance.now();
   const buffer = await off.startRendering();
   const ms = performance.now() - t;
   await sleep(100);
-  const [l, r] = [buffer.getChannelData(0), buffer.getChannelData(1)];
-  const got = new Float32Array(2 * script.frames);
+  const rows = Array.from({ length: ch }, (_, c) => buffer.getChannelData(c));
+  // each pair of channels (1 and 2, then 3 and 4) as interleaved stereo, for the click measure
+  const pairs = Array.from({ length: ch / 2 }, () => new Float32Array(2 * script.frames));
   let maxAbs = 0;
   let differ = 0;
   for (let i = 0; i < script.frames; i++) {
-    got[2 * i] = l[i];
-    got[2 * i + 1] = r[i];
-    for (const c of [0, 1]) {
-      const d = Math.abs(got[2 * i + c] - answer[2 * i + c]);
+    for (let c = 0; c < ch; c++) {
+      const v = rows[c][i];
+      pairs[c >> 1][2 * i + (c & 1)] = v;
+      const d = Math.abs(v - answer[ch * i + c]);
       if (d > maxAbs) maxAbs = d;
       if (d !== 0) differ++;
     }
   }
-  const events = clicks(got, script.messages, Math.round(script.sampleRate * 0.005));
+  const glide = Math.round(script.sampleRate * 0.005);
+  const events = pairs.flatMap((x) => clicks(x, script.messages, glide));
   const worst = events.reduce((w, ev) => Math.max(w, ev.jump / ev.bound), 0);
-  return { error: e.error, frames: script.frames, samples: 2 * script.frames, answerSamples: answer.length, maxAbs, differ, renderMs: ms, refused: e.refused, rejected: e.rejected, clicks: { events: events.length, over: events.filter((ev) => ev.jump > ev.bound).length, worstShareOfBound: worst } };
+  return { error: e.error, frames: script.frames, channels: ch, samples: ch * script.frames, answerSamples: answer.length, maxAbs, differ, renderMs: ms, refused: e.refused, rejected: e.rejected, clicks: { events: events.length, over: events.filter((ev) => ev.jump > ev.bound).length, worstShareOfBound: worst } };
+};
+
+/**
+ * What reaches a destination of two channels from a node of four (0.1, 0.2, 0.4, 0.8) through connectRoute,
+ * for each two-channel route, as set and with the destination mixing four channels down ("speakers"), as a
+ * browser that ignored "discrete" would. Channels 1 and 2 must stay 0.1 and 0.2.
+ */
+wak.routeMix = async () => {
+  const out = [];
+  for (const route of /** @type {const} */ (['master', 'split'])) {
+    for (const mixes of [false, true]) {
+      const off = new OfflineAudioContext(2, 1024, 48000);
+      const node = off.createChannelMerger(4);
+      [0.1, 0.2, 0.4, 0.8].forEach((v, i) => {
+        const c = off.createConstantSource();
+        c.offset.value = v;
+        c.connect(node, 0, i);
+        c.start();
+      });
+      await connectRoute(/** @type {any} */ (off), node, route);
+      if (mixes) off.destination.channelInterpretation = 'speakers';
+      const b = await off.startRendering();
+      out.push({ route, mixes, out: [b.getChannelData(0)[500], b.getChannelData(1)[500]] });
+    }
+  }
+  return out;
+};
+
+/**
+ * Built-in sound `index` made by an instance of the engine on the page (`eng_kit`), as float samples.
+ * @param {any} page The instance's exports.
+ * @param {number} index
+ * @param {number} rate
+ */
+function kitSound(page, index, rate) {
+  const n = page.eng_kit(index, rate);
+  return new Float32Array(page.memory.buffer, page.eng_kit_ptr(), n).slice();
+}
+
+/**
+ * The players on the live engine: built-in sounds load into the pads and the drum machine through the
+ * host; a hit snapped to the beat begins on the first frame of that beat (the pads' reading against the
+ * clock's); the drum machine steps through the bar; the synth's notes sound. It also measures the time
+ * from a note sent by the page to its first sample on the audio thread, and to the speaker as the
+ * browser reports its output (getOutputTimestamp, or outputLatency where that is missing).
+ */
+wak.players = async () => {
+  await engine.stats();
+  const page = /** @type {any} */ (new WebAssembly.Instance(wasm.module, {}).exports);
+  const rate = ctx.sampleRate;
+  const sound = (/** @type {number} */ i) => ({ sampleRate: rate, channels: [kitSound(page, i, rate)] });
+  const pads = rig.add('pads', { controls: { level: 0.5, snap: 1 }, into: [[0, 'in_b']] });
+  const drums = rig.add('drums', { controls: { level: 0.5, steps_1: 0x1111, steps_3: 0xffff } });
+  const synth = rig.add('synth', { controls: { level: 0.3 } });
+  const loads = [await engine.load(pads, sound(11), { sound: 0 })];
+  for (let k = 0; k < 4; k++) loads.push(await engine.load(drums, sound(k), { sound: k }));
+  rig.set(0, 'tempo', 120);
+  await sleep(200);
+  rig.set(pads, 'hit', 0);
+  await sleep(1300); // a beat at 120 BPM is half a second
+  const clockR = /** @type {any} */ (engine.reading(0));
+  const started = /** @type {any} */ (engine.reading(pads)).position;
+  const per = (60 * rate) / 120;
+  const beat = clockR.position + (started - clockR.frame) / per; // the desk's place on that frame
+  const onBeat = Math.ceil(clockR.frame + (Math.round(beat) - clockR.position) * per - 1e-6) === started;
+  const steps = new Set();
+  const off = engine.on('r', () => steps.add(/** @type {any} */ (engine.reading(drums)).position));
+  await sleep(2100);
+  off();
+  const drumLevel = /** @type {any} */ (engine.reading(drums)).rms;
+  // Notes: the time from the page's message to the note's first sample, and to the speaker.
+  const delays = [];
+  for (const hz of [220, 330, 440, 550, 660]) {
+    const before = /** @type {any} */ (engine.reading(synth)).position;
+    const t0 = performance.now();
+    const c0 = ctx.currentTime;
+    rig.set(synth, 'note_on', hz);
+    await sleep(250);
+    const s = /** @type {any} */ (engine.reading(synth)).position;
+    // the note's first sample on the context's clock: engine frames count from the engine's first block (origin)
+    const at = (s + (engine.origin ?? 0)) / rate;
+    const out = typeof ctx.getOutputTimestamp === 'function' ? ctx.getOutputTimestamp() : null;
+    const heard = out && out.performanceTime > 0 ? out.performanceTime + (at - (out.contextTime ?? 0)) * 1000 : t0 + (at - c0) * 1000 + ((ctx.baseLatency ?? 0) + (ctx.outputLatency ?? 0)) * 1000;
+    delays.push({ engineMs: (at - c0) * 1000, speakerMs: heard - t0, via: out && out.performanceTime > 0 ? 'getOutputTimestamp' : 'outputLatency', moved: s !== before, origin: engine.origin });
+    rig.set(synth, 'note_off', hz);
+    await sleep(100);
+  }
+  const synthLevel = /** @type {any} */ (engine.reading(synth)).rms;
+  for (const b of [pads, drums, synth]) rig.remove(b);
+  await sleep(200);
+  const stats = await engine.stats();
+  return { loads: loads.map((l) => l.ok), started, beat, onBeat, steps: [...steps].sort((x, y) => x - y), drumLevel, synthLevel, delays, refused: engine.refused, rejected: engine.rejected, late: stats.late };
 };
 
 /** Injected stalls of the audio thread, to check that the watch sees them. */
@@ -407,16 +509,51 @@ wak.quiet = async (ms) => {
   return engine.stats();
 };
 
-/** Time for one 128-frame block of the full two-deck rig at 48 kHz, on the page and on the audio thread. @param {number} blocks */
+/**
+ * Time for one 128-frame block at 48 kHz: the full two-deck rig on the page and on the audio thread,
+ * and on the audio thread the four-deck rig with Keep key on every deck, playing (`keep4`), with
+ * all four decks jumping together every 2 s (`jump4`: four stages starting at once), and jumping with
+ * every deck's tempo moved on every block (`ride4`). The audio thread's clock may step by a whole
+ * millisecond, so its largest block is known only to that step; the page's runs give the 99th
+ * percentile and the page clock's step (`stepUs`, the least change it shows).
+ * @param {number} blocks
+ */
 wak.bench = async (blocks) => {
   const page = /** @type {any} */ (new WebAssembly.Instance(wasm.module, {}).exports);
-  page.eng_bench(48000, 0);
+  page.eng_bench(48000, 0, 0);
   const t = performance.now();
-  page.eng_bench(48000, blocks);
+  page.eng_bench(48000, blocks, 0);
   const pageMs = performance.now() - t;
-  const w = await engine.bench(blocks, 48000);
   const budgetUs = (128 / 48000) * 1e6;
-  return { budgetUs, page: { usPerBlock: (pageMs * 1000) / blocks, clock: 'performance.now' }, worklet: { usPerBlock: (w.ms * 1000) / blocks, clock: w.clock, ms: w.ms } };
+  /** @param {any} w */
+  const per = (w) => ({ usPerBlock: (w.ms * 1000) / blocks, maxUs: w.maxMs * 1000, clock: w.clock, ms: w.ms });
+  const w = await engine.bench(blocks, 48000, 0);
+  const keep4 = await engine.bench(blocks, 48000, 1);
+  const jump4 = await engine.bench(blocks, 48000, 2);
+  const ride4 = await engine.bench(blocks, 48000, 3);
+  // The page clock's step: the least change it shows over three changes.
+  let stepUs = Infinity;
+  for (let k = 0, a = performance.now(); k < 3; k++) {
+    let b;
+    do b = performance.now();
+    while (b === a);
+    stepUs = Math.min(stepUs, (b - a) * 1000);
+    a = b;
+  }
+  // The four-deck rigs on the page too, block by block: the page's clock is finer than the audio thread's.
+  /** @param {number} rig */
+  const blockByBlock = (rig) => {
+    page.eng_bench(48000, 0, rig);
+    const us = [];
+    for (let i = 0; i < blocks; i++) {
+      const b = performance.now();
+      page.eng_bench(48000, 1, rig);
+      us.push((performance.now() - b) * 1000);
+    }
+    us.sort((a, b) => a - b);
+    return { usPerBlock: us.reduce((a, b) => a + b, 0) / blocks, p99Us: us[Math.round(0.99 * (blocks - 1))], maxUs: us[blocks - 1], stepUs, clock: 'performance.now' };
+  };
+  return { budgetUs, page: { usPerBlock: (pageMs * 1000) / blocks, clock: 'performance.now' }, worklet: per(w), keep4: per(keep4), jump4: per(jump4), ride4: per(ride4), pageKeep4: blockByBlock(1), pageJump4: blockByBlock(2), pageRide4: blockByBlock(3) };
 };
 
 wak.info = () => ({

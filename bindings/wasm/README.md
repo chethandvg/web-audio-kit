@@ -13,7 +13,7 @@ npm install @chethandvg/web-audio-kit
 | `js/decode.js` | `decodeFile`: the browser's decoder first, our own readers if it cannot read an AIFF file or an MP4 file of Apple Lossless sound (that one in a module Worker, `js/alac-worker.js`); `readAiff`, `isAiff`; `formatOf`, which names what is inside a file for messages |
 | `js/mp4.js` | a small MP4 reader: `soundTrack` (the first sound track's sample entry), `isMp4`, `isAlac`, `readAlac` (floats), `readAlacIntegers` (the samples as whole numbers) |
 | `js/alac.js` | `AlacDecoder`: a port of Apple's ALAC decoder (Apache-2.0; Apple's notice is in the file and in NOTICE) |
-| `js/device.js` | the sound part of the device module: `SETTINGS` (the one settings table), `settings`, `engineLimits`, `startFromTap`, `askPlayback`, `watchSound`, `outputDelay`, `setOutputOffset`, `capabilities` |
+| `js/device.js` | the sound part of the device module: `SETTINGS` (the one settings table), `settings`, `engineLimits`, `startFromTap`, `askPlayback`, `watchSound`, `outputDelay`, `setOutputOffset`, `capabilities`, and the headphones' routes: `ROUTES`, `routesHere`, `connectRoute`, `audioOutputs`, `askOutputs` |
 | `js/processor.js` | the AudioWorkletProcessor (loaded by `Engine.create`) |
 | `js/table.js` | the kinds of block and the controls, generated from the Rust crate |
 | `schema/` | JSON Schemas of a message and of a script |

@@ -103,6 +103,31 @@ test('a channel strip (split, filter, a gain of +3 dB, a level) added after a to
   assert.ok([eq, filter, trim, level].every((b) => !rig.blocks[b].present));
 });
 
+test('an effects unit inserted after a tone, engaged, switched between its effects, given another tempo, switched off and removed through the Rig makes no click', () => {
+  const { e, rig, t1: tone, g1: gain } = setup(0.5);
+  rig.connect(0, 'in_a', gain); // before the first frame: nothing sounds yet
+  let fx = -1;
+  noClick(play(e, [
+    ['insert an effects unit after the gain', () => (fx = rig.insert('fx', gain))],
+    ['engage its echo (half a beat at 120 BPM)', () => rig.set(fx, 'engage', 1)],
+    ['the echo comes back', () => {}],
+    ['three quarters of a beat', () => rig.set(fx, 'beats', 0.75)],
+    ['the desk at 128 BPM', () => rig.set(0, 'tempo', 128)],
+    ['switch to the reverb', () => rig.set(fx, 'effect', 1)],
+    ['amount 1', () => rig.set(fx, 'amount', 1)],
+    ['switch to the flanger', () => rig.set(fx, 'effect', 2)],
+    ['a quarter beat', () => rig.set(fx, 'beats', 0.25)],
+    ['switch it off', () => rig.switch(fx, false)],
+    ['switch it on again', () => rig.switch(fx, true)],
+    ['take it out', () => rig.set(fx, 'engage', 0)],
+    ['remove it', () => rig.remove(fx)],
+  ]));
+  assert.equal(e.x.eng_refused(), 0);
+  assert.equal(e.rejected, 0);
+  assert.deepEqual(rig.inputs(0)[0], gain);
+  assert.ok(!rig.blocks[fx].present);
+});
+
 test('blocks added between two sounding tones, where the output heard one, and removed again make no click', () => {
   const { e, rig, t2, g1, g2 } = setup();
   rig.connect(0, 'in_a', g1);
@@ -193,6 +218,21 @@ test('Rig operations sent at once on the same blocks take effect in the order th
   rig.set(swap, 'gain', 0);
   e.render(1280);
   assert.equal(largestPeak(e.render(4800)), 0);
+});
+
+test('a batch committed for an engine frame is recorded at once and lands on that frame', () => {
+  const { e, rig, g1: gain } = setup(0.5);
+  rig.connect(0, 'in_a', gain);
+  e.render(2560);
+  const at = e.x.eng_frame() + 4800;
+  rig.commit([{ frame: 0, block: gain, control: 'gain', value: 0 }], { at });
+  assert.equal(rig.value(gain, 'gain'), 0, 'recorded at once');
+  const before = e.render(4736); // to 64 frames before `at`
+  assert.ok(largestPeak(before.subarray(-256)) > 0.1, 'the tone is heard until the frame');
+  e.render(1280); // the frame and the gain's glide to 0
+  assert.equal(largestPeak(e.render(2560)), 0, 'silent after it');
+  assert.equal(e.x.eng_refused(), 0);
+  assert.equal(e.rejected, 0);
 });
 
 test('the measure across the frame flags a hard cut and an add without start', () => {

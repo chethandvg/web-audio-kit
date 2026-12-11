@@ -4,7 +4,8 @@
 //! Renders a message script natively: the answer the browser's offline render
 //! is compared with.
 //! Usage: cargo run --release --example render -- <script.json> <out.f32>
-//! The output is interleaved stereo, 32-bit floats, little-endian.
+//! The output is the script's channels (2, or 4 with the headphones) interleaved,
+//! 32-bit floats, little-endian.
 
 #[path = "../tests/support/mod.rs"]
 mod support;

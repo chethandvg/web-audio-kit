@@ -1,0 +1,31 @@
+{
+  "$schema": "../../bindings/wasm/schema/script.schema.json",
+  "description": "The effects unit (block 30) on a 440 Hz tone at level 0.5 through gain 7, at 48 kHz: added between the gain and the output (24030), engaged as an echo of half a beat at the desk's 120 BPM (36030), its time set to three quarters of a beat (60030), the desk's tempo moved to 128 BPM on the output (84030), switched to the reverb (108030), its amount raised to 1 (132030), switched to the flanger (156030), its time set to a quarter beat (180030), switched off and on (204030, 216030), back to the echo (228030), taken out so its repeats ring out (252030), and removed in the host's order (off, then one glide later wired round and taken out). Rendered natively and in the browser and compared bit for bit; the no-click measure runs around every message. Default limits: 0 output, 5-6 tones, 7-14 gains, 27 pads, 28 drum machine, 29 synth, 30-31 effects units.",
+  "sampleRate": 48000,
+  "frames": 300000,
+  "messages": [
+    {"frame": 0, "block": 5, "control": "present", "value": 1},
+    {"frame": 0, "block": 5, "control": "freq", "value": 440},
+    {"frame": 0, "block": 5, "control": "level", "value": 0.5},
+    {"frame": 0, "block": 7, "control": "present", "value": 1},
+    {"frame": 0, "block": 7, "control": "in_a", "value": 5},
+    {"frame": 0, "block": 0, "control": "in_a", "value": 7},
+    {"frame": 24030, "block": 30, "control": "present", "value": 1},
+    {"frame": 24030, "block": 30, "control": "in_a", "value": 7},
+    {"frame": 24030, "block": 0, "control": "in_a", "value": 30},
+    {"frame": 36030, "block": 30, "control": "engage", "value": 1},
+    {"frame": 60030, "block": 30, "control": "beats", "value": 0.75},
+    {"frame": 84030, "block": 0, "control": "tempo", "value": 128},
+    {"frame": 108030, "block": 30, "control": "effect", "value": 1},
+    {"frame": 132030, "block": 30, "control": "amount", "value": 1},
+    {"frame": 156030, "block": 30, "control": "effect", "value": 2},
+    {"frame": 180030, "block": 30, "control": "beats", "value": 0.25},
+    {"frame": 204030, "block": 30, "control": "on", "value": 0},
+    {"frame": 216030, "block": 30, "control": "on", "value": 1},
+    {"frame": 228030, "block": 30, "control": "effect", "value": 0},
+    {"frame": 252030, "block": 30, "control": "engage", "value": 0},
+    {"frame": 264030, "block": 30, "control": "on", "value": 0},
+    {"frame": 264270, "block": 0, "control": "in_a", "value": 7},
+    {"frame": 264270, "block": 30, "control": "present", "value": 0}
+  ]
+}

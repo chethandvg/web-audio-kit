@@ -4,13 +4,17 @@
 //! The engine: a fixed pool of blocks, wired into a graph by messages and
 //! rendered in the order of that graph, 128 frames at a time.
 
+use crate::clock::Clock;
+use crate::deck::{Deck, Room, key_stage};
 use crate::glide::{Glide, glide_frames};
-use crate::signal::{floor_i, sin_turns};
+use crate::sampler::{Sampler, Steps};
+use crate::signal::sin_turns;
+use crate::synth::Synth;
 use crate::table::{Control, Kind};
-use crate::track::{MAX_TRACK_SAMPLES, SEG_SAMPLES, Track};
+use crate::track::{MAX_TRACK_SAMPLES, SEG_SAMPLES};
 use mixing_core::{
-    Band, Crossfader, Curve, DjFilter, Interpolation, LOOKAHEAD_SECONDS, Limiter, MixError, Player,
-    Playhead, RELEASE_SECONDS, Split as BandSplit, ThreeBandEq,
+    Band, Crossfader, Curve, DjFilter, Effect, FxUnit, LOOKAHEAD_SECONDS, Limiter, MixError,
+    RELEASE_SECONDS, Split as BandSplit, ThreeBandEq,
 };
 use std::collections::VecDeque;
 use std::fmt;
@@ -19,7 +23,10 @@ use std::fmt;
 pub const BLOCK: usize = mixing_core::BLOCK_FRAMES;
 /// Channels of every block's output: stereo, interleaved.
 pub const CHANNELS: usize = 2;
-const BUF: usize = BLOCK * CHANNELS;
+/// Channels of the engine's output ([`Engine::out`]): 1 and 2 the main output (the master in
+/// stereo, or in Split the master in mono and the headphones in mono), 3 and 4 the headphones in stereo.
+pub const OUTPUTS: usize = 4;
+pub(crate) const BUF: usize = BLOCK * CHANNELS;
 /// The most blocks one engine holds.
 pub const MAX_BLOCKS: usize = 64;
 /// The most messages that can wait in the queue.
@@ -35,7 +42,15 @@ pub const MAX_SPEED: f64 = 16.0;
 pub const MAX_RATE_RATIO: f64 = 4.0;
 /// The limiter's ceiling, in dBFS.
 pub const LIMITER_CEILING_DB: f64 = -0.3;
-const WINDOW_FRAMES: usize = MAX_SPEED as usize * BLOCK + 8;
+/// Seconds of stereo sound one pad holds in [`Limits::DEFAULT`].
+pub const PAD_SECONDS: usize = 8;
+/// Sounds of one set of pads (two banks of sixteen).
+pub const PAD_SOUNDS: usize = 32;
+/// Voices of one set of pads: two for each sound, a hit and the one it fades out, so a hit
+/// never has to cut a sounding voice dead.
+const PAD_VOICES: usize = 2 * PAD_SOUNDS;
+/// Rows of the drum machine, each with its own sound.
+pub const DRUM_ROWS: usize = 4;
 /// A removed limiter that has come to rest (see [`Engine::render`]).
 const AT_REST: usize = usize::MAX;
 
@@ -57,8 +72,18 @@ pub struct Limits {
     pub limiters: usize,
     /// DJ filters.
     pub filters: usize,
+    /// Sets of sampler pads.
+    pub pads: usize,
+    /// Drum machines.
+    pub drums: usize,
+    /// Synths.
+    pub synths: usize,
+    /// Effects units (each holds 3 s of stereo sound for its echo: 2.3 MB at 48 kHz).
+    pub fx: usize,
     /// The most 16-bit samples one deck may hold (frames times channels).
     pub track_samples: usize,
+    /// The most 16-bit samples one sound of the pads or the drum machine may hold.
+    pub sound_samples: usize,
 }
 
 impl Limits {
@@ -73,7 +98,12 @@ impl Limits {
         crossfaders: 2,
         limiters: 2,
         filters: 4,
+        pads: 1,
+        drums: 1,
+        synths: 1,
+        fx: 2,
         track_samples: 10 * 60 * 48_000 * 2,
+        sound_samples: PAD_SECONDS * 48_000 * 2,
     };
 
     /// Blocks of `kind` (always 1 output).
@@ -87,6 +117,10 @@ impl Limits {
             Kind::Crossfader => self.crossfaders,
             Kind::Limiter => self.limiters,
             Kind::Filter => self.filters,
+            Kind::Pads => self.pads,
+            Kind::Drums => self.drums,
+            Kind::Synth => self.synths,
+            Kind::Fx => self.fx,
         }
     }
 
@@ -96,7 +130,8 @@ impl Limits {
     }
 
     /// The id of the first block of `kind`: block 0 is the output, then come
-    /// the decks, tones, gains, splits, crossfaders, limiters and filters.
+    /// the decks, tones, gains, splits, crossfaders, limiters, filters, pads,
+    /// drum machines, synths and effects units.
     pub fn first(&self, kind: Kind) -> usize {
         Kind::ALL
             .iter()
@@ -115,7 +150,9 @@ impl Limits {
     }
 
     fn valid(&self) -> bool {
-        self.blocks() <= MAX_BLOCKS && self.track_samples <= MAX_TRACK_SAMPLES
+        self.blocks() <= MAX_BLOCKS
+            && self.track_samples <= MAX_TRACK_SAMPLES
+            && self.sound_samples <= MAX_TRACK_SAMPLES
     }
 }
 
@@ -206,157 +243,6 @@ impl Tone {
     }
 }
 
-struct Deck {
-    track: Track,
-    head: Playhead,
-    rate: f64,
-    /// The track's sample rate over the engine's.
-    ratio: f64,
-    interp: Interpolation,
-    playing: bool,
-    play: Glide,
-    /// The jump a sounding deck makes once it has faded out.
-    jump: Option<Jump>,
-}
-
-/// A jump of a deck's place: `seek` goes to a place, `shift` moves by an amount.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Jump {
-    /// To this place, in track frames.
-    To(f64),
-    /// By this many track frames, from where the deck is at the jump.
-    By(f64),
-}
-
-impl Jump {
-    /// The place it lands on from `here`; a move stops at the start of the track.
-    fn from(self, here: f64) -> f64 {
-        match self {
-            Jump::To(p) => p,
-            Jump::By(d) => (here + d).clamp(0.0, crate::table::MAX_SEEK),
-        }
-    }
-
-    /// This jump, then `next` (both before the deck has faded out).
-    fn then(self, next: Jump) -> Jump {
-        match (self, next) {
-            (Jump::To(p), Jump::By(_)) => Jump::To(next.from(p)),
-            (Jump::By(a), Jump::By(b)) => Jump::By(a + b),
-            (_, Jump::To(_)) => next,
-        }
-    }
-}
-
-impl Deck {
-    fn speed(&self) -> f64 {
-        (self.rate * self.ratio).clamp(-MAX_SPEED, MAX_SPEED)
-    }
-
-    /// Playing, or still fading out.
-    fn sounding(&self) -> bool {
-        self.playing || !self.play.rests_at(0.0)
-    }
-
-    /// The place, in track frames.
-    fn here(&self) -> f64 {
-        let (whole, frac) = self.head.position();
-        whole as f64 + frac
-    }
-
-    /// Jumps at once, or, while the deck can be heard, fades out, jumps and fades in (see `part`).
-    fn jump_by(&mut self, jump: Jump) -> bool {
-        if self.sounding() {
-            self.jump = Some(self.jump.map_or(jump, |before| before.then(jump)));
-            self.play.set(0.0);
-            true
-        } else {
-            self.head.seek(jump.from(self.here())).is_ok()
-        }
-    }
-
-    fn render(&mut self, out: &mut [f64], window: &mut [i16], mono: &mut [f64]) {
-        let mut at = 0;
-        while at < out.len() {
-            at += CHANNELS * self.part(&mut out[at..], window, mono);
-        }
-    }
-
-    /// Renders up to the end of `out`, or up to the frame where a fade-out
-    /// ends; returns the frames done. The position moves one frame for every
-    /// frame rendered while playing or fading, so it never depends on how the
-    /// stream is cut into blocks.
-    fn part(&mut self, out: &mut [f64], window: &mut [i16], mono: &mut [f64]) -> usize {
-        let len = out.len() / CHANNELS;
-        if !self.sounding() {
-            out.fill(0.0);
-            return len;
-        }
-        let n = match (self.play.target() == 0.0, self.play.left() as usize) {
-            (true, left) if left > 0 => left.min(len),
-            _ => len,
-        };
-        let out = &mut out[..n * CHANNELS];
-        self.read(out, window, mono);
-        for f in out.chunks_exact_mut(CHANNELS) {
-            let g = self.play.next_value();
-            f[0] *= g;
-            f[1] *= g;
-        }
-        self.head.advance(n as u64);
-        if self.play.rests_at(0.0) {
-            if let Some(jump) = self.jump.take() {
-                let _ = self.head.seek(jump.from(self.here()));
-                if self.playing {
-                    self.play.set(1.0);
-                }
-            }
-        }
-        n
-    }
-
-    /// The track from the play position on, through mixing-core's Player. The
-    /// Player reads a plain array, so the frames it needs are first copied out
-    /// of the track's pieces into `window`; the deck's own Playhead keeps the
-    /// exact position.
-    fn read(&self, out: &mut [f64], window: &mut [i16], mono: &mut [f64]) {
-        let ch = self.track.channels;
-        let len = out.len() / CHANNELS;
-        if ch == 0 || len == 0 {
-            out.fill(0.0);
-            return;
-        }
-        let (whole, frac) = self.head.position();
-        let r = self.head.rate();
-        let span = (len as f64 - 1.0) * r;
-        let lo = floor_i(frac + span.min(0.0)) - 1;
-        let hi = floor_i(frac + span.max(0.0)) + 2;
-        let w = &mut window[..(hi - lo + 1) as usize * ch];
-        self.track.window(whole.saturating_add(lo), w);
-        let player = Player::new(ch, self.interp).and_then(|mut p| {
-            p.head = Playhead::new(frac - lo as f64)?;
-            p.head.set_rate(r)?;
-            Ok(p)
-        });
-        let Ok(mut p) = player else {
-            out.fill(0.0);
-            return;
-        };
-        if ch == CHANNELS {
-            if p.render(&*w, out).is_err() {
-                out.fill(0.0);
-            }
-        } else {
-            let m = &mut mono[..len];
-            if p.render(&*w, m).is_err() {
-                m.fill(0.0);
-            }
-            for (f, &v) in out.chunks_exact_mut(CHANNELS).zip(m.iter()) {
-                f.fill(v);
-            }
-        }
-    }
-}
-
 /// The largest move of the filter control that glides; a larger one is a
 /// crossfade (see [`Filter`]). 0.1 of the control is about one octave.
 const FILTER_STEP: f64 = 0.1;
@@ -384,7 +270,7 @@ const FILTER_RISE: usize = FILTER_PAST / 2;
 /// too, while the block fades in at the middle, where it passes its input).
 /// The crossing rule is the engine's own; mixing-core's DjFilter does not have
 /// it (README, "Open items").
-struct Filter {
+pub(crate) struct Filter {
     /// Two filters: `f[live]` is heard, the other takes over in a crossfade.
     f: [DjFilter; 2],
     live: usize,
@@ -402,7 +288,7 @@ struct Filter {
 }
 
 impl Filter {
-    fn new(sample_rate: u32, glide: u32) -> Result<Self, MixError> {
+    pub(crate) fn new(sample_rate: u32, glide: u32) -> Result<Self, MixError> {
         let f = DjFilter::new(sample_rate, CHANNELS)?;
         Ok(Self {
             f: [f.clone(), f],
@@ -419,7 +305,7 @@ impl Filter {
     /// A value given in the frame the block is added (`snap`) is handled as a move from the
     /// middle, where the block starts: it glides there, or waits for the block's memory (see
     /// [`Filter`]), while the block fades in.
-    fn set(&mut self, v: f64) -> bool {
+    pub(crate) fn set(&mut self, v: f64) -> bool {
         self.want = v;
         if self.fade.left() == 0 {
             self.aim();
@@ -428,7 +314,7 @@ impl Filter {
     }
 
     /// Edge goes to both filters, so that the one taking over has it too.
-    fn set_edge(&mut self, e: f64, snap: bool) -> bool {
+    pub(crate) fn set_edge(&mut self, e: f64, snap: bool) -> bool {
         self.f.iter_mut().all(|f| {
             let ok = f.set_edge(e).is_ok();
             if snap {
@@ -492,7 +378,7 @@ impl Filter {
         }
     }
 
-    fn process(&mut self, buf: &mut [f64]) -> Result<(), MixError> {
+    pub(crate) fn process(&mut self, buf: &mut [f64]) -> Result<(), MixError> {
         // A move that waits for the block's memory starts on the very frame the memory is full,
         // whatever the block size.
         let mut at = 0;
@@ -535,7 +421,7 @@ impl Filter {
         self.f[self.live].process(rest)
     }
 
-    fn clear(&mut self) {
+    pub(crate) fn clear(&mut self) {
         self.f.iter_mut().for_each(DjFilter::reset);
         self.fade.reset(1.0);
         self.past.fill(0.0);
@@ -543,8 +429,69 @@ impl Filter {
     }
 }
 
+/// Sampler pads: their sounds, the grid a hit waits for, and their level.
+struct Pads {
+    s: Sampler,
+    snap: f64,
+    level: Glide,
+}
+
+/// The drum machine: a sound for each row, the steps, and the level.
+struct Drums {
+    s: Sampler,
+    steps: Steps,
+    level: Glide,
+}
+
+/// An effects unit that is off or removed hears silence (in `buf`) until it is at rest, so that it
+/// is clean when it is on or added again.
+fn rest(f: &mut FxUnit, buf: &mut [f64]) {
+    if !f.idle() {
+        buf.fill(0.0);
+        let _ = f.process(buf);
+    }
+}
+
+/// Multiplies interleaved stereo `out` by the glide, frame by frame.
+fn level(out: &mut [f64], g: &mut Glide) {
+    for f in out.chunks_exact_mut(CHANNELS) {
+        let v = g.next_value();
+        f[0] *= v;
+        f[1] *= v;
+    }
+}
+
+/// The headphones, kept by the output block: what they hear of the cue mix (the sum of every
+/// block's cue send) and of the master, their level, their limiter, and the route of channels 1 and 2.
+struct Phones {
+    /// mixing-core's crossfader: input a the cue mix, input b the master.
+    blend: Crossfader,
+    level: Glide,
+    /// 0 the master in stereo on channels 1 and 2, 1 Split; a change crossfades.
+    route: Glide,
+    /// The cue mix of the last frames, a limiter's look-ahead long (interleaved), and the frame to
+    /// write next. The master leaves the limiter nearest the output that much later than it went
+    /// in, so the cue mix is delayed by as much, by that limiter's on/off glide
+    /// ([`Engine::lookahead`]): a cued block is then heard in line with itself in the master.
+    line: Vec<f64>,
+    at: usize,
+    /// The headphones' own limiter, after their level: no sample of theirs passes the ceiling.
+    limiter: Limiter,
+}
+
+/// A limiter as every limiter of the engine is: the ceiling, look-ahead and release of mixing-core.
+fn limiter(sample_rate: u32) -> Result<Limiter, MixError> {
+    Limiter::new(
+        sample_rate,
+        CHANNELS,
+        LIMITER_CEILING_DB,
+        LOOKAHEAD_SECONDS,
+        RELEASE_SECONDS,
+    )
+}
+
 enum Unit {
-    Output,
+    Output(Box<Phones>),
     Tone(Tone),
     Deck(Box<Deck>),
     Gain(Glide),
@@ -553,6 +500,14 @@ enum Unit {
     /// The limiter and, once removed, the silent frames fed to it since ([`AT_REST`] when done).
     Limiter(Box<Limiter>, usize),
     Filter(Box<Filter>),
+    Pads(Box<Pads>),
+    Drums(Box<Drums>),
+    Synth(Box<Synth>),
+    /// mixing-core's effects unit: a message never snaps its controls, not even in the frame the
+    /// block is added, so what enters its memory always fades in. Adding it silences its memory and
+    /// ends its glides, which is silent: a block is removed only once it is off, so its send rests
+    /// at 0. Off or removed it hears silence until it is at rest.
+    Fx(Box<FxUnit>),
 }
 
 const BANDS: [Band; 3] = [Band::Low, Band::Mid, Band::High];
@@ -560,37 +515,83 @@ const BANDS: [Band; 3] = [Band::Low, Band::Mid, Band::High];
 impl Unit {
     fn new(kind: Kind, sample_rate: u32, limits: &Limits, glide: u32) -> Result<Self, MixError> {
         Ok(match kind {
-            Kind::Output => Unit::Output,
+            Kind::Output => {
+                let limiter = limiter(sample_rate)?;
+                Unit::Output(Box::new(Phones {
+                    blend: Crossfader::new(sample_rate, CHANNELS)?,
+                    level: Glide::new(1.0, glide),
+                    route: Glide::new(0.0, glide),
+                    line: vec![0.0; limiter.latency() * CHANNELS],
+                    at: 0,
+                    limiter,
+                }))
+            }
             Kind::Tone => Unit::Tone(Tone {
                 phase: 0.0,
                 step: 0.0,
                 level: Glide::new(0.0, glide),
             }),
-            Kind::Deck => Unit::Deck(Box::new(Deck {
-                track: Track::new(limits.track_samples),
-                head: Playhead::new(0.0)?,
-                rate: 1.0,
-                ratio: 1.0,
-                interp: Interpolation::Cubic,
-                playing: false,
-                play: Glide::new(0.0, glide),
-                jump: None,
-            })),
+            Kind::Deck => Unit::Deck(Box::new(Deck::new(
+                limits.track_samples,
+                glide,
+                key_stage(sample_rate)?,
+            )?)),
             Kind::Gain => Unit::Gain(Glide::new(1.0, glide)),
             Kind::Split => Unit::Split(Box::new(ThreeBandEq::new(sample_rate, CHANNELS)?)),
             Kind::Crossfader => Unit::Crossfader(Box::new(Crossfader::new(sample_rate, CHANNELS)?)),
-            Kind::Limiter => Unit::Limiter(
-                Box::new(Limiter::new(
-                    sample_rate,
-                    CHANNELS,
-                    LIMITER_CEILING_DB,
-                    LOOKAHEAD_SECONDS,
-                    RELEASE_SECONDS,
-                )?),
-                AT_REST,
-            ),
+            Kind::Limiter => Unit::Limiter(Box::new(limiter(sample_rate)?), AT_REST),
             Kind::Filter => Unit::Filter(Box::new(Filter::new(sample_rate, glide)?)),
+            Kind::Pads => Unit::Pads(Box::new(Pads {
+                s: Sampler::new(PAD_SOUNDS, PAD_VOICES, limits.sound_samples, glide),
+                snap: 0.0,
+                level: Glide::new(0.0, glide),
+            })),
+            Kind::Drums => Unit::Drums(Box::new(Drums {
+                // Two voices a row: a hit and the one it fades out.
+                s: Sampler::new(DRUM_ROWS, 2 * DRUM_ROWS, limits.sound_samples, glide),
+                steps: Steps::new(),
+                level: Glide::new(0.0, glide),
+            })),
+            Kind::Synth => Unit::Synth(Box::new(Synth::new(sample_rate, glide)?)),
+            Kind::Fx => Unit::Fx(Box::new(FxUnit::new(sample_rate, CHANNELS)?)),
         })
+    }
+
+    /// The sampler of pads or a drum machine.
+    fn sampler(&mut self) -> Option<&mut Sampler> {
+        match self {
+            Unit::Pads(p) => Some(&mut p.s),
+            Unit::Drums(d) => Some(&mut d.s),
+            _ => None,
+        }
+    }
+
+    /// The fourth number of the block's reading: a deck's place in its track, the step the
+    /// drum machine played last (-1 at rest), the engine frame on which the newest hit of the
+    /// pads or note of the synth began to sound; 0 for the rest (the output's is the clock's).
+    fn place(&self) -> f64 {
+        match self {
+            Unit::Deck(d) => d.here(),
+            Unit::Drums(d) => f64::from(d.steps.now),
+            Unit::Pads(p) => p.s.started as f64,
+            Unit::Synth(s) => s.started as f64,
+            Unit::Fx(f) => f.sweep(),
+            _ => 0.0,
+        }
+    }
+
+    /// A source that is off and at rest: its voices stop at once (nothing is heard of them),
+    /// and the drum machine finds its next step from the clock when it is on again.
+    fn rest(&mut self) {
+        match self {
+            Unit::Pads(p) => p.s.hush(),
+            Unit::Drums(d) => {
+                d.s.hush();
+                d.steps.rest();
+            }
+            Unit::Synth(s) => s.hush(),
+            _ => {}
+        }
     }
 
     /// Sets a control of the block's own (not present, on or an input).
@@ -606,32 +607,42 @@ impl Unit {
         };
         match (self, control) {
             (Unit::Tone(t), Control::Level) => glide(&mut t.level),
+            (Unit::Pads(p), Control::Level) => glide(&mut p.level),
+            (Unit::Drums(d), Control::Level) => glide(&mut d.level),
+            (Unit::Synth(s), Control::Level) => glide(&mut s.level),
+            // A hit is played by the engine, which knows the frame and the clock (`Engine::hit`).
+            (Unit::Pads(_), Control::Hit) => true,
+            (Unit::Pads(p), Control::Snap) => {
+                p.snap = v;
+                true
+            }
+            (
+                Unit::Drums(d),
+                c @ (Control::Steps1 | Control::Steps2 | Control::Steps3 | Control::Steps4),
+            ) => {
+                d.steps.rows[(c.id() - Control::Steps1.id()) as usize] = v as u16;
+                true
+            }
+            (Unit::Drums(d), Control::Swing) => {
+                d.steps.set_swing(v);
+                true
+            }
+            (Unit::Drums(d), Control::Mute) => {
+                d.steps.mute = v as u8;
+                true
+            }
+            (Unit::Drums(d), Control::Fill) => {
+                d.steps.fill = v == 1.0;
+                true
+            }
+            (Unit::Synth(s), Control::Filter) => s.filter.set(v),
+            (Unit::Synth(s), Control::Edge) => s.filter.set_edge(v, snap),
+            (Unit::Synth(s), c) => s.set(c, v, snap),
             (Unit::Tone(t), Control::Freq) => {
                 t.step = v / f64::from(sample_rate);
                 true
             }
-            (Unit::Deck(d), Control::Play) => {
-                d.playing = v == 1.0;
-                if d.jump.is_none() {
-                    glide(&mut d.play);
-                }
-                true
-            }
-            (Unit::Deck(d), Control::Rate) => {
-                d.rate = v;
-                d.head.set_rate(d.speed()).is_ok()
-            }
-            (Unit::Deck(d), Control::Seek) => d.jump_by(Jump::To(v)),
-            // A move by nothing is no jump (the default, set when a block is added, is 0).
-            (Unit::Deck(d), Control::Shift) => v == 0.0 || d.jump_by(Jump::By(v)),
-            (Unit::Deck(d), Control::Interp) => {
-                d.interp = if v == 0.0 {
-                    Interpolation::Linear
-                } else {
-                    Interpolation::Cubic
-                };
-                true
-            }
+            (Unit::Deck(d), c) => d.set(c, v, snap),
             (Unit::Gain(g), Control::Gain) => glide(g),
             (Unit::Split(eq), c @ (Control::Low | Control::Mid | Control::High)) => {
                 let band = BANDS[(c.id() - Control::Low.id()) as usize];
@@ -656,7 +667,22 @@ impl Unit {
                 ok
             }
             (Unit::Filter(f), Control::Filter) => f.set(v),
+            (Unit::Fx(f), Control::Effect) => {
+                Effect::from_index(v as usize).is_some_and(|e| f.set_effect(e).is_ok())
+            }
+            (Unit::Fx(f), Control::Beats) => f.set_beats(v).is_ok(),
+            (Unit::Fx(f), Control::Amount) => f.set_amount(v).is_ok(),
+            (Unit::Fx(f), Control::Engage) => f.set_engaged(v == 1.0).is_ok(),
             (Unit::Filter(f), Control::Edge) => f.set_edge(v, snap),
+            (Unit::Output(p), Control::Blend) => {
+                let ok = p.blend.set_position(v).is_ok();
+                if snap {
+                    p.blend.snap();
+                }
+                ok
+            }
+            (Unit::Output(p), Control::Phones) => glide(&mut p.level),
+            (Unit::Output(p), Control::Route) => glide(&mut p.route),
             (Unit::Crossfader(x), Control::Curve) => {
                 x.set_curve(if v == 0.0 {
                     Curve::Smooth
@@ -677,15 +703,18 @@ impl Unit {
     fn clear(&mut self) {
         match self {
             Unit::Tone(t) => t.phase = 0.0,
-            Unit::Deck(d) => {
-                d.jump = None;
-                d.playing = false;
-                d.play.reset(0.0);
-                let _ = d.head.seek(0.0);
-            }
+            Unit::Deck(d) => d.clear(),
             Unit::Split(eq) => eq.reset(),
             Unit::Filter(f) => f.clear(),
-            _ => {}
+            Unit::Synth(s) => {
+                s.hush();
+                s.filter.clear();
+            }
+            Unit::Fx(f) => {
+                f.reset();
+                let _ = f.set_power(true);
+            }
+            u => u.rest(),
         }
     }
 }
@@ -699,6 +728,8 @@ struct Slot {
     /// The weight of inputs a and b in what an effect gives when off: 1, except
     /// while a block just added starts from some of them (`start`).
     feed: [Glide; 2],
+    /// The share of its output the block sends to the cue mix (`cue`), times its on/off glide.
+    cue: Glide,
     out: [f64; BUF],
     meter: BandSplit,
     level: [f64; 3],
@@ -716,8 +747,16 @@ struct Scratch {
     dry: [f64; BUF],
     wet: [f64; BUF],
     bands: [[f64; BUF]; 3],
-    window: Vec<i16>,
-    mono: [f64; BLOCK],
+    room: Box<Room>,
+    /// The cue mix: every block's cue send, summed while the blocks render.
+    cue: [f64; BUF],
+    /// What the headphones hear.
+    phones: [f64; BUF],
+    /// A block's on/off glide, frame by frame, while it moves and the block sends to the cue mix.
+    gate: [f64; BLOCK],
+    /// The on/off glide of the limiter nearest the output, frame by frame (0 without one): how much
+    /// of the cue mix the headphones take delayed.
+    late: [f64; BLOCK],
 }
 
 /// The engine: blocks of every kind in a fixed pool, set up by [`Engine::new`],
@@ -730,12 +769,17 @@ pub struct Engine {
     frame: u64,
     since_reading: usize,
     refused: u64,
+    clock: Clock,
     slots: Vec<Slot>,
     order: Vec<u8>,
+    /// The limiter nearest the output on the master's way to it (found from the output upstream,
+    /// [`Engine::reorder`]): its look-ahead delays the master, so the cue mix copies it.
+    lookahead: Option<u8>,
     events: VecDeque<Message>,
     s: Box<Scratch>,
-    /// The last rendered block, left then right.
-    pub out: [[f32; BLOCK]; 2],
+    /// The last rendered block, one row per channel of the output ([`OUTPUTS`]): 1 and 2 the
+    /// main output (left and right), 3 and 4 the headphones (left and right).
+    pub out: [[f32; BLOCK]; OUTPUTS],
 }
 
 /// An effect that works in place: `w` takes the dry input, then `process` runs on it.
@@ -760,6 +804,7 @@ impl Engine {
         if !limits.valid() {
             return Err(SetupError::Limits);
         }
+        // The synth's wave tables are set up here too, once per synth.
         let glide = glide_frames(sample_rate);
         let mut slots = Vec::with_capacity(limits.blocks());
         for id in 0..limits.blocks() {
@@ -771,6 +816,7 @@ impl Engine {
                 inputs: [None; 2],
                 on: Glide::new(if id == 0 { 1.0 } else { 0.0 }, glide),
                 feed: [Glide::new(1.0, glide); 2],
+                cue: Glide::new(0.0, glide),
                 out: [0.0; BUF],
                 meter: BandSplit::new(sample_rate, CHANNELS)?,
                 level: [0.0; 3],
@@ -786,8 +832,10 @@ impl Engine {
             frame: 0,
             since_reading: 0,
             refused: 0,
+            clock: Clock::new(sample_rate),
             slots,
             order: Vec::with_capacity(MAX_BLOCKS),
+            lookahead: None,
             events: VecDeque::with_capacity(EVENT_CAP),
             s: Box::new(Scratch {
                 a: [0.0; BUF],
@@ -795,10 +843,13 @@ impl Engine {
                 dry: [0.0; BUF],
                 wet: [0.0; BUF],
                 bands: [[0.0; BUF]; 3],
-                window: vec![0; WINDOW_FRAMES * CHANNELS],
-                mono: [0.0; BLOCK],
+                room: Room::new(),
+                cue: [0.0; BUF],
+                phones: [0.0; BUF],
+                gate: [0.0; BLOCK],
+                late: [0.0; BLOCK],
             }),
-            out: [[0.0; BLOCK]; 2],
+            out: [[0.0; BLOCK]; OUTPUTS],
         };
         for id in 0..e.slots.len() {
             e.defaults(id);
@@ -882,13 +933,15 @@ impl Engine {
             .map_or([None; 2], |s| s.inputs.map(|i| i.map(usize::from)))
     }
 
+    /// The desk's place in beats now (its clock: the output's `tempo` and `beat`).
+    pub fn beat(&self) -> f64 {
+        self.clock.beat_at(self.frame)
+    }
+
     /// The play position of deck `block`, in track frames.
     pub fn position(&self, block: usize) -> Option<f64> {
         match &self.slots.get(block)?.unit {
-            Unit::Deck(d) => {
-                let (w, f) = d.head.position();
-                Some(w as f64 + f)
-            }
+            Unit::Deck(d) => Some(d.here()),
             _ => None,
         }
     }
@@ -910,6 +963,10 @@ impl Engine {
         if !c.applies_to(kind) || !c.accepts(value) || self.events.len() == EVENT_CAP {
             return false;
         }
+        let frame = match c {
+            Control::Seek | Control::Shift => self.jump_start(frame),
+            _ => frame,
+        };
         // Sorted by frame; messages for the same frame keep their order.
         let at = self
             .events
@@ -926,6 +983,16 @@ impl Engine {
             },
         );
         true
+    }
+
+    /// The frame a deck's `seek` or `shift` for `frame` is applied on, so that it lands on `frame`:
+    /// the place it goes to plays at full level there. Two glides before (the fade-out, then the
+    /// switch to the place less one glide of track, then the fade-in), or now when that has passed
+    /// (frame 0 is at once): it then lands two glides from now, the place it goes to still at full
+    /// level. One rule for every jump: a cue point, a loop roll's repeat and its return.
+    fn jump_start(&self, frame: u64) -> u64 {
+        let lead = 2 * u64::from(glide_frames(self.sample_rate));
+        frame.saturating_sub(lead).max(self.frame)
     }
 
     /// [`Engine::event`] for a [`Message`].
@@ -980,28 +1047,54 @@ impl Engine {
         if self.sounding(block) || !ok_ratio {
             return false;
         }
-        let Some(d) = self.deck(block) else {
-            return false;
-        };
-        d.ratio = ratio;
-        d.jump = None;
-        let placed = d.head.seek(0.0).is_ok() && d.head.set_rate(d.speed()).is_ok();
-        placed && d.track.start(frames, channels)
+        self.deck(block)
+            .is_some_and(|d| d.load(frames, channels, ratio))
     }
 
     /// Appends interleaved 16-bit samples to the track loading in deck
     /// `block`. The deck can play while it loads. Memory is requested only
     /// when the track outgrows the pieces the deck has: one 64 KB piece at a time.
     pub fn append(&mut self, block: usize, pcm: &[i16]) -> bool {
+        if let Some(s) = self.slots.get_mut(block).and_then(|s| s.unit.sampler()) {
+            let at = s.loading;
+            return s.sounds[at].append(pcm);
+        }
         self.deck(block).is_some_and(|d| d.track.append(pcm))
     }
 
-    /// Channels of the track in deck `block` (0 when none).
+    /// Channels of the track in deck `block`, or of the sound loading in pads
+    /// or a drum machine `block` (0 when none).
     pub fn channels(&self, block: usize) -> usize {
         match self.slots.get(block).map(|s| &s.unit) {
             Some(Unit::Deck(d)) => d.track.channels,
+            Some(Unit::Pads(p)) => p.s.sounds[p.s.loading].channels,
+            Some(Unit::Drums(d)) => d.s.sounds[d.s.loading].channels,
             _ => 0,
         }
+    }
+
+    /// Starts loading sound `sound` of pads or a drum machine `block`: `frames`
+    /// frames of 1 or 2 channels at the engine's own rate (`sound_rate`; a sound
+    /// at another rate is refused: the page converts it, so that a hit stays
+    /// exact to the frame). Then [`Engine::append`] fills it. Refused while that
+    /// sound plays or waits to play. Requests no memory until it is filled.
+    pub fn load_sound(
+        &mut self,
+        block: usize,
+        sound: usize,
+        frames: usize,
+        channels: usize,
+        sound_rate: f64,
+    ) -> bool {
+        let rate = f64::from(self.sample_rate);
+        let Some(s) = self.slots.get_mut(block).and_then(|s| s.unit.sampler()) else {
+            return false;
+        };
+        if sound >= s.sounds.len() || sound_rate != rate || !s.quiet(sound) {
+            return false;
+        }
+        s.loading = sound;
+        s.sounds[sound].start(frames, channels)
     }
 
     /// Renders `n` frames (at most [`BLOCK`]) into [`Engine::out`]. Messages
@@ -1073,11 +1166,8 @@ impl Engine {
                 *level = 0.0;
             }
             r[3] = match &slot.unit {
-                Unit::Deck(d) => {
-                    let (w, f) = d.head.position();
-                    w as f64 + f
-                }
-                _ => 0.0,
+                Unit::Output(_) => self.clock.beat_at(self.frame),
+                u => u.place(),
             };
             r[4] = std::mem::take(&mut slot.peak);
             let [left, right] = std::mem::take(&mut slot.power);
@@ -1099,6 +1189,11 @@ impl Engine {
                 let slot = &mut self.slots[id];
                 if slot.on.target() != m.value {
                     slot.on.set(m.value);
+                    // An effects unit switched off takes its effects out over the same glide, so
+                    // that its memory stops growing and rings out unheard.
+                    if let Unit::Fx(f) = &mut slot.unit {
+                        let _ = f.set_power(m.value == 1.0);
+                    }
                     // A block still starting from some of its inputs takes them all back now.
                     for f in slot.feed.iter_mut().filter(|f| !f.rests_at(1.0)) {
                         f.set_after(1.0, 0);
@@ -1107,6 +1202,33 @@ impl Engine {
                 true
             }
             Control::Start => self.start(id, m.value as u8),
+            Control::Tempo => {
+                self.clock.set_tempo(m.value, self.frame);
+                true
+            }
+            Control::Beat => {
+                // The place at the message's frame. One that arrives after its frame has passed (a
+                // page held up past it) counts on from that frame, so the place is still right; a
+                // frame of 0 means at once.
+                let from = if m.frame > 0 && m.frame < self.frame {
+                    m.frame
+                } else {
+                    self.frame
+                };
+                self.clock.set_beat(m.value, from);
+                true
+            }
+            Control::Hit => self.hit(id, m.value),
+            Control::Cue => {
+                let snap = self.slots[id].added_at == self.frame;
+                let cue = &mut self.slots[id].cue;
+                if snap {
+                    cue.reset(m.value);
+                } else {
+                    cue.set(m.value);
+                }
+                true
+            }
             Control::InA => self.wire(id, 0, m.value),
             Control::InB => self.wire(id, 1, m.value),
             c => {
@@ -1116,15 +1238,40 @@ impl Engine {
         }
     }
 
+    /// Pads `id` play sound `v` (none for -1): at once, or on the first frame of the
+    /// desk's next snapped beat. A block that is switched off plays nothing.
+    fn hit(&mut self, id: usize, v: f64) -> bool {
+        let (frame, clock) = (self.frame, self.clock);
+        let slot = &mut self.slots[id];
+        let Unit::Pads(p) = &mut slot.unit else {
+            return false;
+        };
+        if v >= 0.0 && slot.on.target() != 0.0 {
+            let wait = if p.snap > 0.0 {
+                clock.snap(frame, p.snap) - frame
+            } else {
+                0
+            };
+            p.s.start(v as usize, wait, 1.0);
+        }
+        true
+    }
+
     /// Every control of the block's own back to its default, at once.
     fn defaults(&mut self, id: usize) {
         let slot = &mut self.slots[id];
         slot.unit.clear();
+        slot.cue.reset(0.0);
         for c in Control::ALL {
             if c.applies_to(slot.kind)
                 && !matches!(
                     c,
-                    Control::Present | Control::On | Control::InA | Control::InB | Control::Start
+                    Control::Present
+                        | Control::On
+                        | Control::InA
+                        | Control::InB
+                        | Control::Start
+                        | Control::Cue
                 )
             {
                 slot.unit.set(c, c.spec().default, true, self.sample_rate);
@@ -1272,19 +1419,46 @@ impl Engine {
                 }
             }
         }
+        // The limiter nearest the output: from the output upstream, breadth first.
+        self.lookahead = None;
+        let mut queue = [0u8; MAX_BLOCKS];
+        let (mut head, mut tail, mut seen) = (0, 1, 1u64);
+        while head < tail {
+            let b = queue[head] as usize;
+            head += 1;
+            if self.slots[b].kind == Kind::Limiter {
+                self.lookahead = Some(b as u8);
+                break;
+            }
+            for i in self.slots[b].inputs.into_iter().flatten() {
+                if seen & (1 << i) == 0 {
+                    seen |= 1 << i;
+                    queue[tail] = i;
+                    tail += 1;
+                }
+            }
+        }
     }
 
     /// Renders `len` frames of every present block, then the removed limiters
     /// that are still coming to rest, and writes the output at `at`.
     fn run(&mut self, at: usize, len: usize) {
         let m = len * CHANNELS;
+        self.s.cue[..m].fill(0.0);
+        // without a limiter before the output the cue mix is not delayed (one fills it while it renders)
+        self.s.late[..len].fill(0.0);
         for k in 0..self.order.len() {
             let id = self.order[k] as usize;
             self.process(id, m);
         }
         // A removed limiter is fed silence until its delay line is empty and
         // its gain is back at exactly 1, so that it is clean when added again.
+        // A removed effects unit hears silence until it is at rest, so that it is clean when added again.
         for slot in self.slots.iter_mut().filter(|s| !s.present) {
+            if let Unit::Fx(f) = &mut slot.unit {
+                rest(f, &mut self.s.wet[..m]);
+                continue;
+            }
             let Unit::Limiter(l, fed) = &mut slot.unit else {
                 continue;
             };
@@ -1298,16 +1472,76 @@ impl Engine {
                 }
             }
         }
-        let o = &self.slots[0].out;
-        for (i, f) in o[..m].chunks_exact(CHANNELS).enumerate() {
-            self.out[0][at + i] = f[0].clamp(-1.0, 1.0) as f32;
-            self.out[1][at + i] = f[1].clamp(-1.0, 1.0) as f32;
+        self.output(at, m);
+    }
+
+    /// Writes `m` samples of the output at `at`: the master (the output block's sound) on
+    /// channels 1 and 2, or in Split the master and the headphones each summed to mono; the
+    /// headphones on channels 3 and 4: the cue mix, delayed as the master is by the limiter
+    /// nearest the output, blended with the master, at their level, through their own limiter.
+    /// While the route rests at 0, channels 1 and 2 are the master exactly as without headphones.
+    fn output(&mut self, at: usize, m: usize) {
+        let Self { slots, s, out, .. } = self;
+        let slot = &mut slots[0];
+        let Unit::Output(p) = &mut slot.unit else {
+            return;
+        };
+        let master = &slot.out[..m];
+        let (cue, phones) = (&mut s.cue[..m], &mut s.phones[..m]);
+        // Exact at both ends: the cue mix as it is while that limiter is off, a look-ahead later while it is on.
+        let look = p.line.len() / CHANNELS;
+        for (f, &w) in cue.chunks_exact_mut(CHANNELS).zip(&s.late) {
+            let d = p.at * CHANNELS;
+            for (v, kept) in f.iter_mut().zip(&mut p.line[d..d + CHANNELS]) {
+                let late = std::mem::replace(kept, *v);
+                *v = w * late + (1.0 - w) * *v;
+            }
+            p.at = (p.at + 1) % look;
+        }
+        let _ = p.blend.process(cue, master, phones);
+        for f in phones.chunks_exact_mut(CHANNELS) {
+            let g = p.level.next_value();
+            f[0] *= g;
+            f[1] *= g;
+        }
+        let _ = p.limiter.process(phones);
+        let [l, r, pl, pr] = out;
+        let to = |v: f64| v.clamp(-1.0, 1.0) as f32;
+        if p.route.rests_at(0.0) {
+            for (i, f) in master.chunks_exact(CHANNELS).enumerate() {
+                l[at + i] = to(f[0]);
+                r[at + i] = to(f[1]);
+            }
+        } else {
+            for (i, (f, h)) in master
+                .chunks_exact(CHANNELS)
+                .zip(phones.chunks_exact(CHANNELS))
+                .enumerate()
+            {
+                let k = p.route.next_value();
+                let (mono, ears) = (0.5 * (f[0] + f[1]), 0.5 * (h[0] + h[1]));
+                // exact at both ends: the master's channel at 0, the mono sum at 1
+                l[at + i] = to((1.0 - k) * f[0] + k * mono);
+                r[at + i] = to((1.0 - k) * f[1] + k * ears);
+            }
+        }
+        for (i, h) in phones.chunks_exact(CHANNELS).enumerate() {
+            pl[at + i] = to(h[0]);
+            pr[at + i] = to(h[1]);
         }
     }
 
     /// Renders `m` samples of block `id` into its output and meters them.
     fn process(&mut self, id: usize, m: usize) {
-        let Self { slots, s, .. } = self;
+        let Self {
+            slots,
+            s,
+            clock,
+            frame,
+            lookahead,
+            ..
+        } = self;
+        let frame = *frame;
         let [ia, ib] = slots[id].inputs;
         gather(&mut s.a[..m], ia.map(|i| &slots[i as usize].out[..m]));
         gather(&mut s.b[..m], ib.map(|i| &slots[i as usize].out[..m]));
@@ -1325,9 +1559,9 @@ impl Engine {
         wet[active * CHANNELS..].fill(0.0);
         let w = &mut wet[..active * CHANNELS];
         match &mut slot.unit {
-            Unit::Output => w.copy_from_slice(dry),
+            Unit::Output(_) => w.copy_from_slice(dry),
             Unit::Tone(t) => t.render(w),
-            Unit::Deck(d) => d.render(w, &mut s.window, &mut s.mono),
+            Unit::Deck(d) => d.render(w, &mut s.room),
             Unit::Gain(g) => {
                 for (o, i) in w.chunks_exact_mut(CHANNELS).zip(dry.chunks_exact(CHANNELS)) {
                     let v = g.next_value();
@@ -1341,6 +1575,37 @@ impl Engine {
             }
             Unit::Limiter(l, _) => through(w, dry, |b| l.process(b)),
             Unit::Filter(f) => through(w, dry, |b| f.process(b)),
+            Unit::Pads(p) => {
+                p.s.render(w, s.room.window(), frame);
+                level(w, &mut p.level);
+            }
+            Unit::Drums(d) => {
+                let Drums {
+                    s: voices, steps, ..
+                } = &mut **d;
+                steps.run(clock, frame, active, |row, wait, g| {
+                    voices.start(row, wait, g)
+                });
+                voices.render(w, s.room.window(), frame);
+                level(w, &mut d.level);
+            }
+            Unit::Synth(syn) => {
+                let _ = syn.render(w, frame);
+            }
+            Unit::Fx(f) => {
+                // The desk's one tempo; under the effects' slowest they keep time at it.
+                let _ = f.set_bpm(clock.tempo().max(mixing_core::FX_MIN_BPM));
+                if slot.on.rests_at(0.0) {
+                    // Off, it gives its dry input; its memory hears silence until it is at rest.
+                    rest(f, w);
+                } else {
+                    through(w, dry, |b| f.process(b));
+                }
+            }
+        }
+        // A source that is off and at rest stops its voices (nothing is heard of them).
+        if active < len {
+            slot.unit.rest();
         }
         // What the block gives when off: silence for a source and the output
         // (`passes` false); for an effect its inputs, each by its weight: both
@@ -1363,24 +1628,51 @@ impl Engine {
         };
         // The on/off glide: a straight crossfade between the block's sound and that.
         let out = &mut slot.out[..m];
-        if slot.on.rests_at(1.0) {
+        let sends = !slot.cue.rests_at(0.0);
+        // The on/off glide as it is for the cue send: 1 or 0 while it rests, else frame by frame in `gate`.
+        let resting = if slot.on.rests_at(1.0) {
             out.copy_from_slice(wet);
+            Some(1.0)
         } else if slot.on.rests_at(0.0) {
             if passes {
                 out.copy_from_slice(off);
             } else {
                 out.fill(0.0);
             }
+            Some(0.0)
         } else {
-            for ((o, w), d) in out
+            for (((o, w), d), gate) in out
                 .chunks_exact_mut(CHANNELS)
                 .zip(wet.chunks_exact(CHANNELS))
                 .zip(off.chunks_exact(CHANNELS))
+                .zip(s.gate.iter_mut())
             {
                 let g = slot.on.next_value();
+                *gate = g;
                 for c in 0..CHANNELS {
                     let off = if passes { d[c] } else { 0.0 };
                     o[c] = g * w[c] + (1.0 - g) * off;
+                }
+            }
+            None
+        };
+        // The limiter nearest the output: its on/off glide says how much of the cue mix comes delayed.
+        if *lookahead == Some(id as u8) {
+            match resting {
+                Some(v) => s.late[..len].fill(v),
+                None => s.late[..len].copy_from_slice(&s.gate[..len]),
+            }
+        }
+        // The cue send: the output times the cue glide times the on/off glide, added to the cue mix.
+        if sends {
+            for (i, (q, o)) in s.cue[..m]
+                .chunks_exact_mut(CHANNELS)
+                .zip(out.chunks_exact(CHANNELS))
+                .enumerate()
+            {
+                let g = slot.cue.next_value() * resting.unwrap_or(s.gate[i]);
+                for c in 0..CHANNELS {
+                    q[c] += g * o[c];
                 }
             }
         }

@@ -12,6 +12,8 @@ crate-type = ["cdylib"]
 # that the browser's audio thread does not have (measured in M0 Trial B).
 [dependencies]
 web_audio_kit = { package = "web-audio-kit", path = "../.." }
+# The pitch of the synth's keys for the page (eng_note_hz), the project's own (Apache-2.0).
+pitch-math = "0.1.2"
 
 [profile.release]
 opt-level = 3

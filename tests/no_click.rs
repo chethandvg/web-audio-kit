@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: 2026 Chethan Dandebala Venkatarama
 
-//! webaudio:NO-CLICK: adding, removing and switching off blocks while a tone
+//! webaudio:NO-CLICK and webaudio:FX: adding, removing and switching off blocks while a tone
 //! plays makes no jump between samples larger than the sound's own largest
 //! step plus what a straight 5 ms crossfade can add (2 · peak / glide frames).
 //! The jump is measured from 64 frames before each message, across its frame.
@@ -11,53 +11,39 @@
 mod support;
 
 use signal_core::SplitMix64;
-use support::{largest_jump, script};
+use support::{around, largest_jump, script};
 use web_audio_kit::{Control, Engine, Kind, Limits, Message, glide_frames};
-
-/// The bound around an event at frame `f`, from the sound itself: its largest
-/// step in the steady stretches before and after, plus 2 · its peak / the glide.
-fn bound(out: &[f32], f: usize, glide: usize) -> (f32, f32) {
-    let own = largest_jump(out, f.saturating_sub(3000), f.saturating_sub(100)).max(largest_jump(
-        out,
-        f + 3 * glide,
-        f + 3 * glide + 3000,
-    ));
-    let peak = out[2 * f.saturating_sub(3000)..2 * (f + 3 * glide + 3000).min(out.len() / 2)]
-        .iter()
-        .fold(0.0f32, |m, v| m.max(v.abs()));
-    (own, own + 2.0 * peak / glide as f32)
-}
-
-/// The largest jump from 64 frames before an event at frame `f` to 64 after its
-/// glides, then the sound's own step and the bound (see [`bound`]).
-fn around(out: &[f32], f: usize, glide: usize) -> (f32, f32, f32) {
-    let (own, limit) = bound(out, f, glide);
-    (largest_jump(out, f - 64, f + 2 * glide + 64), own, limit)
-}
 
 #[test]
 fn adding_removing_and_switching_off_make_no_click() {
-    let s = script("no-click.json");
-    let (out, e) = s.render(|| 128).unwrap();
-    assert_eq!(e.refused(), 0);
-    let glide = glide_frames(s.sample_rate) as usize;
-    let mut frames: Vec<u64> = s
-        .messages
-        .iter()
-        .map(|m| m.frame)
-        .filter(|&f| f > 0)
-        .collect();
-    frames.dedup();
-    let tone_step = 2.0 * 0.5 * (std::f64::consts::PI * 440.0 / 48_000.0).sin();
-    println!("tone step {tone_step:.5}, glide {glide} frames");
-    for f in frames {
-        let f = f as usize;
-        let (jump, own, limit) = around(&out, f, glide);
-        println!(
-            "frame {f:>6}: largest jump {jump:.5}, own step {own:.5}, bound {limit:.5}, ratio {:.3}",
-            jump / own.max(1e-9)
-        );
-        assert!(jump <= limit, "a click at frame {f}: {jump} > {limit}");
+    // The no-click script, and the effects script (an effects unit added, engaged, switched
+    // between its effects, its time and the desk's tempo changed, switched off and removed).
+    for name in ["no-click.json", "fx.json"] {
+        let s = script(name);
+        let (out, e) = s.render(|| 128).unwrap();
+        assert_eq!(e.refused(), 0);
+        let glide = glide_frames(s.sample_rate) as usize;
+        let mut frames: Vec<u64> = s
+            .messages
+            .iter()
+            .map(|m| m.frame)
+            .filter(|&f| f > 0)
+            .collect();
+        frames.dedup();
+        let tone_step = 2.0 * 0.5 * (std::f64::consts::PI * 440.0 / 48_000.0).sin();
+        println!("{name}: tone step {tone_step:.5}, glide {glide} frames");
+        for f in frames {
+            let f = f as usize;
+            let (jump, own, limit) = around(&out, f, glide);
+            println!(
+                "frame {f:>6}: largest jump {jump:.5}, own step {own:.5}, bound {limit:.5}, ratio {:.3}",
+                jump / own.max(1e-9)
+            );
+            assert!(
+                jump <= limit,
+                "{name}: a click at frame {f}: {jump} > {limit}"
+            );
+        }
     }
 }
 

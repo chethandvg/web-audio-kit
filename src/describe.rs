@@ -7,7 +7,10 @@
 //! test fails when a checked-in copy is stale, so the page and the engine
 //! always agree.
 
-use crate::{BLOCK, Control, Kind, Limits, MAX_BLOCK_ID, READING_STRIDE, SEG_SAMPLES};
+use crate::{
+    BLOCK, Control, DRUM_ROWS, KIT, Kind, Limits, MAX_BLOCK_ID, NOTES, OUTPUTS, PAD_SOUNDS,
+    READING_STRIDE, SEG_SAMPLES, WAVES,
+};
 
 /// Where the generated files live, relative to the repository root.
 pub const FILES: [&str; 3] = [
@@ -28,7 +31,7 @@ fn quoted(names: impl Iterator<Item = &'static str>) -> String {
         .join(", ")
 }
 
-const LIMIT_KEYS: [(&str, &str); 8] = [
+const LIMIT_KEYS: [(&str, &str); 13] = [
     ("decks", "decks"),
     ("tones", "tones"),
     ("gains", "gains"),
@@ -36,10 +39,18 @@ const LIMIT_KEYS: [(&str, &str); 8] = [
     ("crossfaders", "crossfaders"),
     ("limiters", "limiters"),
     ("filters", "DJ filters"),
+    ("pads", "sets of sampler pads"),
+    ("drums", "drum machines"),
+    ("synths", "synths"),
+    ("fx", "effects units"),
     ("trackSamples", "the most 16-bit samples one deck may hold"),
+    (
+        "soundSamples",
+        "the most 16-bit samples one sound of the pads or the drum machine may hold",
+    ),
 ];
 
-fn limit_values(l: &Limits) -> [usize; 8] {
+fn limit_values(l: &Limits) -> [usize; 13] {
     [
         l.decks,
         l.tones,
@@ -48,7 +59,12 @@ fn limit_values(l: &Limits) -> [usize; 8] {
         l.crossfaders,
         l.limiters,
         l.filters,
+        l.pads,
+        l.drums,
+        l.synths,
+        l.fx,
         l.track_samples,
+        l.sound_samples,
     ]
 }
 
@@ -90,6 +106,19 @@ pub fn js_table() -> String {
         .zip(limit_values(&Limits::DEFAULT))
         .map(|((k, _), v)| format!("{k}: {v}"))
         .collect();
+    let numbers = |v: &[f64]| v.iter().map(f64::to_string).collect::<Vec<_>>().join(", ");
+    let fx = format!(
+        "times: Object.freeze([{}]), echoFeedback: {}, flangerFeedback: {}, flangerSeconds: Object.freeze([{}]), reverbTailPerBeat: {}, flangerSweepPerBeat: {}",
+        numbers(&mixing_core::FX_TIMES),
+        mixing_core::ECHO_FEEDBACK,
+        mixing_core::FLANGER_FEEDBACK,
+        numbers(&[
+            mixing_core::FLANGER_MIN_SECONDS,
+            mixing_core::FLANGER_MAX_SECONDS
+        ]),
+        mixing_core::REVERB_TAIL_PER_BEAT,
+        mixing_core::FLANGER_SWEEP_PER_BEAT,
+    );
     format!(
         "// SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: 2026 Chethan Dandebala Venkatarama
@@ -131,18 +160,34 @@ export const BLOCK = {BLOCK};
 export const MAX_BLOCKS = {};
 /** 16-bit samples in one loading chunk: one 64 KB piece of track memory. */
 export const CHUNK_SAMPLES = {SEG_SAMPLES};
-/** Numbers per block in a reading: the low, mid and high level, the play position (decks), the peak (the largest absolute sample), the RMS level of the whole output, then the RMS level of its left and of its right channel. */
+/** Numbers per block in a reading: the low, mid and high level, the play position (decks; for an effects unit where the flanger's comb is, 0 to 1), the peak (the largest absolute sample), the RMS level of the whole output, then the RMS level of its left and of its right channel. */
 export const READING_STRIDE = {READING_STRIDE};
+/** Channels of the engine's output: 1 and 2 the main output (the master in stereo, or in Split the master in mono and the headphones in mono), 3 and 4 the headphones in stereo. */
+export const OUTPUTS = {OUTPUTS};
 /** The glide time of every switch and control, in seconds (mixing-core's RAMP_SECONDS). */
 export const GLIDE_SECONDS = {};
 /** The engine's limits for a script that gives none (scripts and tests). A page takes its limits from the device settings table (device.js), never from here. @type {{Readonly<Record<string, number>>}} */
 export const DEFAULT_LIMITS = Object.freeze({{ {} }});
+/** The built-in sounds of the pads and the drum machine (`eng_kit`), by number; the drum machine's rows play the first {DRUM_ROWS}. */
+export const KIT = Object.freeze([{}]);
+/** Sounds of one set of pads (the `hit` control's values). */
+export const PAD_SOUNDS = {PAD_SOUNDS};
+/** Rows of the drum machine. */
+export const DRUM_ROWS = {DRUM_ROWS};
+/** The synth's waves, in the order of its `wave` control. */
+export const WAVES = Object.freeze([{}]);
+/** Notes the synth sounds at once. */
+export const NOTES = {NOTES};
+/** The effects unit's constants (mixing-core's FX_TIMES, ECHO_FEEDBACK, FLANGER_FEEDBACK, FLANGER_MIN_SECONDS and FLANGER_MAX_SECONDS, REVERB_TAIL_PER_BEAT, FLANGER_SWEEP_PER_BEAT): the times a DJ picks from, in beats; the echo's and the flanger's feedback at full amount; the flanger's shortest and longest delay, in seconds; and the reverb's tail and the flanger's sweep, in beats per beat of the time. A page draws an effect from these. */
+export const FX = Object.freeze({{ {fx} }});
 ",
         kinds.join("\n"),
         controls.join("\n"),
         MAX_BLOCK_ID + 1.0,
         mixing_core::RAMP_SECONDS,
-        limits.join(", ")
+        limits.join(", "),
+        quoted(KIT.into_iter()),
+        quoted(WAVES.into_iter())
     )
 }
 
@@ -174,7 +219,7 @@ pub fn message_schema() -> String {
   \"additionalProperties\": false,
   \"properties\": {{
     \"frame\": {{ \"type\": \"integer\", \"minimum\": 0, \"description\": \"The engine frame it lands on (frames since the engine started). Left out: the start of the next block. A frame that has passed also means the start of the next block. A host may send a batch with frames counted from the frame it arrives at.\" }},
-    \"block\": {{ \"type\": \"integer\", \"minimum\": 0, \"maximum\": {}, \"description\": \"The block: 0 is the output, then the decks, tones, gains, splits, crossfaders, limiters and filters, as many of each as the limits hold.\" }},
+    \"block\": {{ \"type\": \"integer\", \"minimum\": 0, \"maximum\": {}, \"description\": \"The block: 0 is the output, then the decks, tones, gains, splits, crossfaders, limiters, filters, pads, drum machines, synths and effects units, as many of each as the limits hold.\" }},
     \"control\": {{ \"enum\": [{}], \"description\": {} }},
     \"value\": {{ \"type\": \"number\" }}
   }},
@@ -212,6 +257,7 @@ pub fn script_schema() -> String {
     \"description\": {{ \"type\": \"string\" }},
     \"sampleRate\": {{ \"type\": \"integer\", \"minimum\": 8000, \"maximum\": 384000 }},
     \"frames\": {{ \"type\": \"integer\", \"minimum\": 1, \"description\": \"Frames to render.\" }},
+    \"channels\": {{ \"enum\": [2, {OUTPUTS}], \"description\": \"Channels of the output rendered and compared: 2, the main output (left out, 2), or {OUTPUTS}, the headphones' too.\" }},
     \"limits\": {{
       \"type\": \"object\",
       \"description\": \"How many blocks of each kind; left out, the engine's defaults. At most {} blocks in all.\",
@@ -235,6 +281,20 @@ pub fn script_schema() -> String {
         }}
       }}
     }},
+    \"sounds\": {{
+      \"type\": \"array\",
+      \"description\": \"Built-in sounds loaded into sounds of pads or drum machines before the first block.\",
+      \"items\": {{
+        \"type\": \"object\",
+        \"required\": [\"block\", \"sound\", \"kit\"],
+        \"additionalProperties\": false,
+        \"properties\": {{
+          \"block\": {{ \"type\": \"integer\", \"minimum\": 1, \"maximum\": {} }},
+          \"sound\": {{ \"type\": \"integer\", \"minimum\": 0, \"maximum\": {} }},
+          \"kit\": {{ \"type\": \"integer\", \"minimum\": 0, \"maximum\": {}, \"description\": \"The number of a built-in sound (KIT), made by the engine itself on both sides at the script's sample rate.\" }}
+        }}
+      }}
+    }},
     \"messages\": {{ \"type\": \"array\", \"maxItems\": {}, \"items\": {{ \"$ref\": \"message.schema.json\" }} }}
   }}
 }}
@@ -242,6 +302,9 @@ pub fn script_schema() -> String {
         MAX_BLOCK_ID + 1.0,
         limits.join(",\n"),
         MAX_BLOCK_ID,
+        MAX_BLOCK_ID,
+        PAD_SOUNDS - 1,
+        KIT.len() - 1,
         crate::EVENT_CAP
     )
 }

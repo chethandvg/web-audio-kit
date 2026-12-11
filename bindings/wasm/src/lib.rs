@@ -12,8 +12,8 @@
 
 use std::cell::UnsafeCell;
 use web_audio_kit::{
-    BLOCK, Control, Engine, Limits, MAX_BLOCKS, MAX_TRACK_SAMPLES, Message, SEG_SAMPLES, quantize,
-    rig, test_material, to_pcm,
+    BLOCK, Control, Engine, KIT, Limits, MAX_BLOCKS, MAX_TRACK_SAMPLES, Message, PAD_SOUNDS,
+    SEG_SAMPLES, kit_sound, quantize, rig, test_material, to_pcm,
 };
 
 struct Global<T>(UnsafeCell<T>);
@@ -34,10 +34,11 @@ impl<T> Global<T> {
 }
 
 static ENGINE: Global<Option<Engine>> = Global::new(None);
-static BENCH: Global<Option<Engine>> = Global::new(None);
+static BENCH: Global<Option<(Engine, u32, u64)>> = Global::new(None);
 static CHUNK: Global<[i16; SEG_SAMPLES]> = Global::new([0; SEG_SAMPLES]);
 static READINGS: Global<Vec<f64>> = Global::new(Vec::new());
 static MATERIAL: Global<Vec<i16>> = Global::new(Vec::new());
+static KIT_SOUND: Global<Vec<f32>> = Global::new(Vec::new());
 
 /// `v` as a whole number in `lo..=hi`, or `None` (also for NaN and infinities).
 fn whole(v: f64, lo: u64, hi: u64) -> Option<u64> {
@@ -61,8 +62,9 @@ fn rate(sample_rate: f64) -> Option<u32> {
 }
 
 /// Starts a fresh engine at `sample_rate` with the given numbers of blocks
-/// (the device limits, in the order of the kinds) and the most 16-bit samples
-/// a deck may hold. Call once, before anything else: this is where memory is set up.
+/// (the device limits, in the order of the kinds), the most 16-bit samples a
+/// deck may hold and the most one sound of the pads or the drum machine may
+/// hold. Call once, before anything else: this is where memory is set up.
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
 pub extern "C" fn eng_init(
@@ -74,10 +76,28 @@ pub extern "C" fn eng_init(
     crossfaders: f64,
     limiters: f64,
     filters: f64,
+    pads: f64,
+    drums: f64,
+    synths: f64,
+    fx: f64,
     track_samples: f64,
+    sound_samples: f64,
 ) -> f64 {
-    let counts = [decks, tones, gains, splits, crossfaders, limiters, filters]
-        .map(|v| whole(v, 0, MAX_BLOCKS as u64).map(|x| x as usize));
+    let counts = [
+        decks,
+        tones,
+        gains,
+        splits,
+        crossfaders,
+        limiters,
+        filters,
+        pads,
+        drums,
+        synths,
+        fx,
+    ]
+    .map(|v| whole(v, 0, MAX_BLOCKS as u64).map(|x| x as usize));
+    let samples = |v| whole(v, 0, MAX_TRACK_SAMPLES as u64).map(|x| x as usize);
     let (
         Some(sr),
         [
@@ -88,12 +108,18 @@ pub extern "C" fn eng_init(
             Some(crossfaders),
             Some(limiters),
             Some(filters),
+            Some(pads),
+            Some(drums),
+            Some(synths),
+            Some(fx),
         ],
         Some(track_samples),
+        Some(sound_samples),
     ) = (
         rate(sample_rate),
         counts,
-        whole(track_samples, 0, MAX_TRACK_SAMPLES as u64),
+        samples(track_samples),
+        samples(sound_samples),
     )
     else {
         return 0.0;
@@ -106,7 +132,12 @@ pub extern "C" fn eng_init(
         crossfaders,
         limiters,
         filters,
-        track_samples: track_samples as usize,
+        pads,
+        drums,
+        synths,
+        fx,
+        track_samples,
+        sound_samples,
     };
     match Engine::new(sr, limits) {
         Ok(e) => {
@@ -185,7 +216,8 @@ pub extern "C" fn eng_render(frames: f64) -> f64 {
     }
 }
 
-/// Address of the output block: 128 left samples, then 128 right samples (f32).
+/// Address of the output: 128 samples (f32) of each of its four channels, one after the
+/// other: the main output's left and right, then the headphones' left and right.
 #[unsafe(no_mangle)]
 pub extern "C" fn eng_out_ptr() -> f64 {
     engine().map_or(0.0, |e| address(e.out.as_ptr()))
@@ -264,7 +296,56 @@ pub extern "C" fn eng_load(block: f64, frames: f64, channels: f64, sample_rate: 
     flag(e.load(b, f, c, f64::from(r)))
 }
 
-/// Appends `frames` frames from the loading buffer to the track loading in deck `block`.
+/// Starts loading sound `sound` (0 to 31) of pads or a drum machine `block`:
+/// `frames` frames of 1 or 2 channels at `sample_rate` Hz, which must be the
+/// engine's own. Then `eng_append` fills it. Refused while that sound plays.
+#[unsafe(no_mangle)]
+pub extern "C" fn eng_load_sound(
+    block: f64,
+    sound: f64,
+    frames: f64,
+    channels: f64,
+    sample_rate: f64,
+) -> f64 {
+    let (Some((e, b, f, c)), Some(s), Some(r)) = (
+        track_args(block, frames, channels),
+        whole(sound, 0, PAD_SOUNDS as u64 - 1),
+        rate(sample_rate),
+    ) else {
+        return 0.0;
+    };
+    flag(e.load_sound(b, s as usize, f, c, f64::from(r)))
+}
+
+/// Makes built-in sound `index` (`KIT` in table.js) at `sample_rate`, mono
+/// float samples, and returns their number; `eng_kit_ptr` gives their address.
+/// 0 when there is no such sound. For the page's own instance, never the audio
+/// thread: it requests memory.
+#[unsafe(no_mangle)]
+pub extern "C" fn eng_kit(index: f64, sample_rate: f64) -> f64 {
+    let sound = whole(index, 0, KIT.len() as u64 - 1)
+        .zip(rate(sample_rate))
+        .and_then(|(i, sr)| kit_sound(i as usize, sr));
+    let k = KIT_SOUND.get();
+    *k = sound.unwrap_or_default();
+    k.len() as f64
+}
+
+/// The address of the samples `eng_kit` made last.
+#[unsafe(no_mangle)]
+pub extern "C" fn eng_kit_ptr() -> f64 {
+    address(KIT_SOUND.get().as_ptr())
+}
+
+/// The equal-tempered frequency of key `midi` (69 is the A at 440 Hz), from
+/// pitch-math: the synth's keys are given in hertz. NaN when refused.
+#[unsafe(no_mangle)]
+pub extern "C" fn eng_note_hz(midi: f64) -> f64 {
+    pitch_math::midi_to_hz(midi).unwrap_or(f64::NAN)
+}
+
+/// Appends `frames` frames from the loading buffer to the track loading in deck `block`,
+/// or to the sound loading in pads or a drum machine `block`.
 #[unsafe(no_mangle)]
 pub extern "C" fn eng_append(block: f64, frames: f64) -> f64 {
     let (Some(e), Some(b)) = (engine(), whole(block, 0, MAX_BLOCKS as u64)) else {
@@ -300,24 +381,37 @@ pub extern "C" fn eng_material(sample_rate: f64, frames: f64) -> f64 {
     address(m.as_ptr())
 }
 
-/// Renders `blocks` blocks of the full two-deck rig on a second engine and
-/// returns a sum of samples (so the work cannot be skipped). `blocks` = 0
-/// only builds the rig, which requests memory: call it before timing. NaN when refused.
+/// Renders `blocks` blocks of a rig on a second engine and returns a sum of
+/// samples (so the work cannot be skipped). `rig` 0 is the full two-deck rig
+/// with an effects unit running its reverb (the effect that costs the most)
+/// after it, 1 the four-deck rig with Keep key on every deck, 2 the same with
+/// all four decks jumping together every 2 s (four Keep key stages starting at
+/// once), 3 the same jumping with every deck's tempo moved on every block.
+/// `blocks` = 0 only builds the rig, which requests memory: call it before
+/// timing. NaN when refused.
 #[unsafe(no_mangle)]
-pub extern "C" fn eng_bench(sample_rate: f64, blocks: f64) -> f64 {
-    let (Some(sr), Some(n)) = (rate(sample_rate), whole(blocks, 0, 1 << 24)) else {
+pub extern "C" fn eng_bench(sample_rate: f64, blocks: f64, rig: f64) -> f64 {
+    let (Some(sr), Some(n), Some(kind)) = (
+        rate(sample_rate),
+        whole(blocks, 0, 1 << 24),
+        whole(rig, 0, 3),
+    ) else {
         return f64::NAN;
     };
-    let rig = BENCH.get();
-    if n == 0 || rig.as_ref().is_none_or(|e| e.sample_rate() != sr) {
-        *rig = rig::two_deck_engine(sr).ok();
+    let bench = BENCH.get();
+    if n == 0 || bench.as_ref().is_none_or(|b| b.1 != sr || b.2 != kind) {
+        let made = match kind {
+            0 => rig::two_deck_fx_engine(sr, 1.0),
+            _ => rig::four_deck_engine(sr, true),
+        };
+        *bench = made.ok().map(|e| (e, sr, kind));
     }
-    let Some(e) = rig.as_mut() else {
+    let Some((e, _, _)) = bench.as_mut() else {
         return f64::NAN;
     };
     let mut sum = 0.0;
     for _ in 0..n {
-        e.render(BLOCK);
+        rig::bench_block(e, kind >= 2, kind == 3);
         sum += f64::from(e.out[0][0]);
     }
     sum
@@ -329,32 +423,32 @@ mod tests {
 
     #[test]
     fn the_exports_check_their_numbers() {
-        assert_eq!(
-            eng_init(44_100.5, 4.0, 2.0, 8.0, 4.0, 2.0, 2.0, 4.0, 1e6),
-            0.0
-        );
-        assert_eq!(
-            eng_init(48_000.0, 65.0, 2.0, 8.0, 4.0, 2.0, 2.0, 4.0, 1e6),
-            0.0
-        );
-        assert_eq!(
-            eng_init(48_000.0, 4.0, 2.0, 8.0, 4.0, 2.0, 2.0, 0.5, 1e6),
-            0.0
-        );
-        assert_eq!(
-            eng_init(48_000.0, 4.0, 2.0, 8.0, 4.0, 2.0, 2.0, 4.0, 1e6),
-            1.0
-        );
-        assert_eq!(eng_blocks(), 27.0);
+        let init = |sr, decks, filters, synths, fx| {
+            eng_init(
+                sr, decks, 2.0, 8.0, 4.0, 2.0, 2.0, filters, 1.0, 1.0, synths, fx, 1e6, 1e5,
+            )
+        };
+        assert_eq!(init(44_100.5, 4.0, 4.0, 1.0, 2.0), 0.0);
+        assert_eq!(init(48_000.0, 65.0, 4.0, 1.0, 2.0), 0.0);
+        assert_eq!(init(48_000.0, 4.0, 0.5, 1.0, 2.0), 0.0);
+        assert_eq!(init(48_000.0, 4.0, 4.0, 1.5, 2.0), 0.0);
+        assert_eq!(init(48_000.0, 4.0, 4.0, 1.0, 0.5), 0.0);
+        assert_eq!(init(48_000.0, 4.0, 4.0, 1.0, 2.0), 1.0);
+        assert_eq!(eng_blocks(), 32.0);
         assert_eq!(
             (
                 eng_kind(0.0),
                 eng_kind(1.0),
                 eng_kind(5.0),
                 eng_kind(23.0),
-                eng_kind(27.0)
+                eng_kind(30.0),
+                eng_kind(32.0)
             ),
-            (0.0, 1.0, 2.0, 7.0, -1.0)
+            (0.0, 1.0, 2.0, 7.0, 11.0, -1.0)
+        );
+        assert_eq!(
+            (eng_kind(27.0), eng_kind(28.0), eng_kind(29.0)),
+            (8.0, 9.0, 10.0)
         );
         assert_eq!(eng_glide_frames(), 240.0);
         for bad in [0.0, 128.5, 129.0, -1.0, f64::INFINITY] {
@@ -362,7 +456,7 @@ mod tests {
         }
         assert_eq!(eng_render(128.0), 1.0);
         assert_eq!(eng_frame(), 128.0);
-        assert_eq!(eng_event(0.0, 27.0, 0.0, 1.0), 0.0);
+        assert_eq!(eng_event(0.0, 32.0, 0.0, 1.0), 0.0);
         assert_eq!(eng_event(0.0, 0.5, 1.0, 1.0), 0.0);
         assert_eq!(eng_event(-1.0, 1.0, 0.0, 1.0), 0.0);
         assert_eq!(eng_event(0.0, 1.0, 0.0, 1.0), 1.0);
@@ -390,11 +484,30 @@ mod tests {
         assert_eq!(eng_quantize(f64::NAN), 0.0);
         assert_eq!(
             eng_readings_len(),
-            1.0 + (web_audio_kit::READING_STRIDE * 27) as f64
+            1.0 + (web_audio_kit::READING_STRIDE * 32) as f64
         );
+        // A built-in sound, loaded into the pads (block 27) at the engine's rate only.
+        let n = eng_kit(2.0, 48_000.0);
+        assert!(n > 1000.0 && eng_kit_ptr() != 0.0);
+        assert_eq!(
+            (eng_kit(16.0, 48_000.0), eng_kit(0.5, 48_000.0)),
+            (0.0, 0.0)
+        );
+        assert_eq!(eng_load_sound(27.0, 0.0, 100.0, 1.0, 44_100.0), 0.0);
+        assert_eq!(eng_load_sound(27.0, 32.0, 100.0, 1.0, 48_000.0), 0.0);
+        assert_eq!(eng_load_sound(1.0, 0.0, 100.0, 1.0, 48_000.0), 0.0);
+        assert_eq!(eng_load_sound(27.0, 3.0, 100.0, 1.0, 48_000.0), 1.0);
+        assert_eq!(eng_append(27.0, 100.0), 1.0);
+        assert_eq!((eng_note_hz(69.0), eng_note_hz(81.0)), (440.0, 880.0));
+        assert!(eng_note_hz(f64::NAN).is_nan());
         assert_ne!(eng_readings(), 0.0);
         assert_ne!(eng_material(48_000.0, 100.0), 0.0);
-        assert!(eng_bench(48_000.0, 0.0).is_finite() && eng_bench(48_000.0, 2.0).is_finite());
-        assert!(eng_bench(48_000.0, 0.5).is_nan());
+        for rig in [0.0, 1.0, 2.0, 3.0] {
+            assert!(
+                eng_bench(48_000.0, 0.0, rig).is_finite()
+                    && eng_bench(48_000.0, 2.0, rig).is_finite()
+            );
+        }
+        assert!(eng_bench(48_000.0, 0.5, 0.0).is_nan() && eng_bench(48_000.0, 1.0, 4.0).is_nan());
     }
 }

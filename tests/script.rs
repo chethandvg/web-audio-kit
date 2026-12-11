@@ -17,13 +17,20 @@ fn rms(x: &[f32]) -> f64 {
 
 #[test]
 fn scripts_render_the_same_in_any_block_size_with_nothing_refused() {
-    for name in ["two-deck.json", "no-click.json"] {
+    for name in [
+        "two-deck.json",
+        "no-click.json",
+        "loop-cue.json",
+        "beats.json",
+        "cue.json",
+        "fx.json",
+    ] {
         let s: Script = script(name);
         let (a, ea) = s.render(|| 128).unwrap();
         let mut rng = SplitMix64::new(7);
         let (b, eb) = s.render(|| (rng.next_u64() % 128 + 1) as usize).unwrap();
         assert_eq!((ea.refused(), eb.refused()), (0, 0), "{name}");
-        // Bit for bit, except the last bit of a deck's sample (see tests/properties.rs).
+        // Bit for bit (see tests/properties.rs).
         let worst = a
             .iter()
             .zip(&b)
@@ -35,12 +42,18 @@ fn scripts_render_the_same_in_any_block_size_with_nothing_refused() {
             .filter(|(x, y)| x.to_bits() != y.to_bits())
             .count();
         println!("{name}: random block sizes: {differ} samples differ, by at most {worst:e}");
-        assert!(
-            worst <= 1e-6,
-            "{name}: block sizes changed the sound by {worst}"
+        assert_eq!(
+            (differ, worst),
+            (0, 0.0),
+            "{name}: block sizes changed the sound"
         );
         assert!(a.iter().all(|v| v.is_finite() && v.abs() <= 1.0), "{name}");
-        println!("{name}: {} frames, RMS {:.4}", a.len() / 2, rms(&a));
+        println!(
+            "{name}: {} frames of {} channels, RMS {:.4}",
+            a.len() / s.channels,
+            s.channels,
+            rms(&a)
+        );
         assert!(rms(&a) > 0.01, "{name} is silent");
     }
 }
@@ -183,9 +196,11 @@ fn a_shift_moves_the_place_by_its_amount_whenever_it_lands() {
         e.render_into(48_000, &mut Vec::new());
         assert!(e.send(at(48_000, deck, first.0, first.1)));
         assert!(e.send(at(48_001, deck, second.0, second.1)));
-        e.render_into(e.glide_frames() as usize + 2, &mut Vec::new());
+        e.render_into(2 * e.glide_frames() as usize + 2, &mut Vec::new());
         let place = e.position(deck).unwrap();
-        // Two frames after the fade-out the deck has moved two frames' worth (under 2) from where it jumped to.
+        // Two frames after the jump lands (two glides after it is applied: the fade-out, the switch
+        // to a glide of track short of the place, the fade-in) the deck has moved two frames' worth
+        // (under 2) from the place it went to.
         assert!(
             place >= want && place < want + 2.0,
             "{first:?} then {second:?}: {place}, want {want}"
