@@ -28,17 +28,18 @@ fn quoted(names: impl Iterator<Item = &'static str>) -> String {
         .join(", ")
 }
 
-const LIMIT_KEYS: [(&str, &str); 7] = [
+const LIMIT_KEYS: [(&str, &str); 8] = [
     ("decks", "decks"),
     ("tones", "tones"),
     ("gains", "gains"),
     ("splits", "splits"),
     ("crossfaders", "crossfaders"),
     ("limiters", "limiters"),
+    ("filters", "DJ filters"),
     ("trackSamples", "the most 16-bit samples one deck may hold"),
 ];
 
-fn limit_values(l: &Limits) -> [usize; 7] {
+fn limit_values(l: &Limits) -> [usize; 8] {
     [
         l.decks,
         l.tones,
@@ -46,6 +47,7 @@ fn limit_values(l: &Limits) -> [usize; 7] {
         l.splits,
         l.crossfaders,
         l.limiters,
+        l.filters,
         l.track_samples,
     ]
 }
@@ -129,7 +131,7 @@ export const BLOCK = {BLOCK};
 export const MAX_BLOCKS = {};
 /** 16-bit samples in one loading chunk: one 64 KB piece of track memory. */
 export const CHUNK_SAMPLES = {SEG_SAMPLES};
-/** Numbers per block in a reading: the low, mid and high level, then the play position. */
+/** Numbers per block in a reading: the low, mid and high level, the play position (decks), the peak (the largest absolute sample), the RMS level of the whole output, then the RMS level of its left and of its right channel. */
 export const READING_STRIDE = {READING_STRIDE};
 /** The glide time of every switch and control, in seconds (mixing-core's RAMP_SECONDS). */
 export const GLIDE_SECONDS = {};
@@ -172,7 +174,7 @@ pub fn message_schema() -> String {
   \"additionalProperties\": false,
   \"properties\": {{
     \"frame\": {{ \"type\": \"integer\", \"minimum\": 0, \"description\": \"The engine frame it lands on (frames since the engine started). Left out: the start of the next block. A frame that has passed also means the start of the next block. A host may send a batch with frames counted from the frame it arrives at.\" }},
-    \"block\": {{ \"type\": \"integer\", \"minimum\": 0, \"maximum\": {}, \"description\": \"The block: 0 is the output, then the decks, tones, gains, splits, crossfaders and limiters, as many of each as the limits hold.\" }},
+    \"block\": {{ \"type\": \"integer\", \"minimum\": 0, \"maximum\": {}, \"description\": \"The block: 0 is the output, then the decks, tones, gains, splits, crossfaders, limiters and filters, as many of each as the limits hold.\" }},
     \"control\": {{ \"enum\": [{}], \"description\": {} }},
     \"value\": {{ \"type\": \"number\" }}
   }},

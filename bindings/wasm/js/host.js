@@ -28,6 +28,7 @@ import { CHUNK_SAMPLES, CONTROLS, KINDS, READING_STRIDE } from './table.js';
  * @property {number} splits
  * @property {number} crossfaders
  * @property {number} limiters
+ * @property {number} filters DJ filters.
  * @property {number} trackSamples The most 16-bit samples one deck may hold.
  */
 
@@ -46,6 +47,10 @@ import { CHUNK_SAMPLES, CONTROLS, KINDS, READING_STRIDE } from './table.js';
  * @property {number} mid RMS level of the mid band.
  * @property {number} high RMS level of the high band.
  * @property {number} position A deck's place in its track, in track frames (0 for other kinds).
+ * @property {number} peak The largest absolute sample of the block's output since the reading before (above 1 is over full scale).
+ * @property {number} rms RMS level of the block's whole output. Where two bands overlap (at a crossover each carries half the sound) the bands' powers add to less than it, so it is measured on its own.
+ * @property {number} left RMS level of the left channel of the block's output.
+ * @property {number} right RMS level of its right channel.
  */
 
 /** The audio-thread module. */
@@ -124,6 +129,8 @@ export class Engine {
     this.stopLoad = new Map();
     /** @type {Float64Array | null} The latest readings. */
     this.last = null;
+    /** Each block's largest peak, held until `peak(block)` takes it. */
+    this.peaks = new Peaks();
     /** Messages refused when applied, and refused by the queue, as of the latest readings. */
     this.refused = 0;
     this.rejected = 0;
@@ -135,6 +142,7 @@ export class Engine {
     this.port.onmessage = ({ data }) => {
       if (data.type === 'r') {
         this.last = data.v;
+        this.peaks.add(data.v);
         this.refused = data.refused;
         this.rejected = data.rejected;
       }
@@ -229,7 +237,25 @@ export class Engine {
     const v = this.last;
     if (!v) return null;
     const o = 1 + READING_STRIDE * block;
-    return { frame: v[0], low: v[o], mid: v[o + 1], high: v[o + 2], position: v[o + 3] };
+    return { frame: v[0], low: v[o], mid: v[o + 1], high: v[o + 2], position: v[o + 3], peak: v[o + 4], rms: v[o + 5], left: v[o + 6], right: v[o + 7] };
+  }
+
+  /**
+   * The largest peak of a block over the readings that arrived since this was last asked for (see Peaks).
+   * @param {number} block
+   */
+  peak(block) {
+    return this.peaks.take(block);
+  }
+
+  /**
+   * The RMS level of each band of a block over the readings that arrived since the last peak or mean
+   * of it was asked for (see Peaks): a page that draws slower than readings come still sees all of the sound.
+   * @param {number} block
+   * @returns {{ low: number, mid: number, high: number }}
+   */
+  mean(block) {
+    return this.peaks.mean(block);
   }
 
   /**
@@ -301,6 +327,62 @@ export class Engine {
    */
   bench(blocks, sampleRate) {
     return this.request({ type: 'bench', blocks, sampleRate }, 'bench', 60000);
+  }
+}
+
+/**
+ * Each block's largest peak, and the power of each of its bands, over the readings, held until they
+ * are taken. Readings can come faster than a page draws, so a Clip sign drawn from the latest reading
+ * alone could miss a short clip, and a light fed only the latest reading would see the sound at the
+ * moments the page happens to draw (on a slow page, short beats alias into a slow swing). A page can
+ * also draw faster than readings come, so a take with no reading since the one before gives what that
+ * one gave. Every reading covers the same span of frames, so the mean of their powers is the power
+ * over all of them.
+ */
+export class Peaks {
+  held = new Float64Array(0);
+  shown = new Float64Array(0);
+  /** The three bands' summed powers since the last take, three numbers per block, and their RMS at it. */
+  power = new Float64Array(0);
+  bands = new Float64Array(0);
+  count = new Uint32Array(0);
+  fresh = new Uint8Array(0);
+
+  /** @param {Float64Array} v A reading: the engine frame, then READING_STRIDE numbers per block. */
+  add(v) {
+    const n = (v.length - 1) / READING_STRIDE;
+    if (this.held.length !== n) {
+      Object.assign(this, { held: new Float64Array(n), shown: new Float64Array(n), power: new Float64Array(3 * n), bands: new Float64Array(3 * n), count: new Uint32Array(n), fresh: new Uint8Array(n) });
+    }
+    // A block's first three numbers are its bands' RMS levels, the fifth its peak.
+    for (let b = 0, o = 1; b < n; b += 1, o += READING_STRIDE) {
+      if (v[o + 4] > this.held[b]) this.held[b] = v[o + 4];
+      for (let k = 0; k < 3; k += 1) this.power[3 * b + k] += v[o + k] * v[o + k];
+      this.count[b] += 1;
+    }
+    this.fresh.fill(1);
+  }
+
+  /** The largest peak since the last take. @param {number} block */
+  take(block) {
+    if (this.fresh[block]) {
+      this.shown[block] = this.held[block];
+      this.held[block] = 0;
+      for (let k = 3 * block; k < 3 * block + 3; k += 1) {
+        this.bands[k] = Math.sqrt(this.power[k] / this.count[block]);
+        this.power[k] = 0;
+      }
+      this.count[block] = 0;
+      this.fresh[block] = 0;
+    }
+    return this.shown[block] ?? 0;
+  }
+
+  /** The bands' RMS levels since the last take (one take serves both this and the peak). @param {number} block */
+  mean(block) {
+    this.take(block);
+    const o = 3 * block;
+    return { low: this.bands[o] ?? 0, mid: this.bands[o + 1] ?? 0, high: this.bands[o + 2] ?? 0 };
   }
 }
 

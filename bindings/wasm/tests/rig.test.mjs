@@ -78,6 +78,31 @@ test('add, insert, switch off and remove through the Rig make no click', () => {
   assert.throws(() => rig.remove(0), /cannot be removed/);
 });
 
+test('a channel strip (split, filter, a gain of +3 dB, a level) added after a tone, worked and removed through the Rig makes no click', () => {
+  const { e, rig, t1: tone, g1: gain } = setup(0.5);
+  rig.connect(0, 'in_a', gain); // before the first frame: nothing sounds yet
+  let [eq, filter, trim, level] = [-1, -1, -1, -1];
+  noClick(play(e, [
+    ['insert a split after the tone', () => (eq = rig.insert('split', tone))],
+    ['insert a filter after the split', () => (filter = rig.insert('filter', eq))],
+    ['insert a gain of +3 dB after the filter', () => (trim = rig.insert('gain', filter, { gain: 10 ** (3 / 20) }))],
+    ['insert a level of 0.8 after that', () => (level = rig.insert('gain', trim, { gain: 0.8 }))],
+    ['kill the low band', () => rig.set(eq, 'kill_low', 1)],
+    ['turn the filter to a low-pass at 2.5 kHz', () => rig.set(filter, 'filter', -0.3)],
+    ['drag it across the middle', () => rig.set(filter, 'filter', 0.02)],
+    ['switch the filter off', () => rig.switch(filter, false)],
+    ['switch it on again', () => rig.switch(filter, true)],
+    ['remove the level', () => rig.remove(level)],
+    ['remove the gain', () => rig.remove(trim)],
+    ['remove the filter', () => rig.remove(filter)],
+    ['remove the split', () => rig.remove(eq)],
+  ]));
+  assert.equal(e.x.eng_refused(), 0);
+  assert.equal(e.rejected, 0);
+  assert.deepEqual([rig.inputs(0)[0], rig.inputs(gain)[0]], [gain, tone]);
+  assert.ok([eq, filter, trim, level].every((b) => !rig.blocks[b].present));
+});
+
 test('blocks added between two sounding tones, where the output heard one, and removed again make no click', () => {
   const { e, rig, t2, g1, g2 } = setup();
   rig.connect(0, 'in_a', g1);

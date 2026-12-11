@@ -61,8 +61,8 @@ fn rate(sample_rate: f64) -> Option<u32> {
 }
 
 /// Starts a fresh engine at `sample_rate` with the given numbers of blocks
-/// (the device limits) and the most 16-bit samples a deck may hold. Call once,
-/// before anything else: this is where memory is set up.
+/// (the device limits, in the order of the kinds) and the most 16-bit samples
+/// a deck may hold. Call once, before anything else: this is where memory is set up.
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
 pub extern "C" fn eng_init(
@@ -73,23 +73,29 @@ pub extern "C" fn eng_init(
     splits: f64,
     crossfaders: f64,
     limiters: f64,
+    filters: f64,
     track_samples: f64,
 ) -> f64 {
-    let n = |v| whole(v, 0, MAX_BLOCKS as u64).map(|x| x as usize);
-    let (Some(sr), Some(decks), Some(tones), Some(gains), Some(splits), Some(crossfaders)) = (
+    let counts = [decks, tones, gains, splits, crossfaders, limiters, filters]
+        .map(|v| whole(v, 0, MAX_BLOCKS as u64).map(|x| x as usize));
+    let (
+        Some(sr),
+        [
+            Some(decks),
+            Some(tones),
+            Some(gains),
+            Some(splits),
+            Some(crossfaders),
+            Some(limiters),
+            Some(filters),
+        ],
+        Some(track_samples),
+    ) = (
         rate(sample_rate),
-        n(decks),
-        n(tones),
-        n(gains),
-        n(splits),
-        n(crossfaders),
-    ) else {
-        return 0.0;
-    };
-    let (Some(limiters), Some(track_samples)) = (
-        n(limiters),
+        counts,
         whole(track_samples, 0, MAX_TRACK_SAMPLES as u64),
-    ) else {
+    )
+    else {
         return 0.0;
     };
     let limits = Limits {
@@ -99,6 +105,7 @@ pub extern "C" fn eng_init(
         splits,
         crossfaders,
         limiters,
+        filters,
         track_samples: track_samples as usize,
     };
     match Engine::new(sr, limits) {
@@ -322,13 +329,32 @@ mod tests {
 
     #[test]
     fn the_exports_check_their_numbers() {
-        assert_eq!(eng_init(44_100.5, 4.0, 2.0, 8.0, 4.0, 2.0, 2.0, 1e6), 0.0);
-        assert_eq!(eng_init(48_000.0, 65.0, 2.0, 8.0, 4.0, 2.0, 2.0, 1e6), 0.0);
-        assert_eq!(eng_init(48_000.0, 4.0, 2.0, 8.0, 4.0, 2.0, 2.0, 1e6), 1.0);
-        assert_eq!(eng_blocks(), 23.0);
         assert_eq!(
-            (eng_kind(0.0), eng_kind(1.0), eng_kind(5.0), eng_kind(23.0)),
-            (0.0, 1.0, 2.0, -1.0)
+            eng_init(44_100.5, 4.0, 2.0, 8.0, 4.0, 2.0, 2.0, 4.0, 1e6),
+            0.0
+        );
+        assert_eq!(
+            eng_init(48_000.0, 65.0, 2.0, 8.0, 4.0, 2.0, 2.0, 4.0, 1e6),
+            0.0
+        );
+        assert_eq!(
+            eng_init(48_000.0, 4.0, 2.0, 8.0, 4.0, 2.0, 2.0, 0.5, 1e6),
+            0.0
+        );
+        assert_eq!(
+            eng_init(48_000.0, 4.0, 2.0, 8.0, 4.0, 2.0, 2.0, 4.0, 1e6),
+            1.0
+        );
+        assert_eq!(eng_blocks(), 27.0);
+        assert_eq!(
+            (
+                eng_kind(0.0),
+                eng_kind(1.0),
+                eng_kind(5.0),
+                eng_kind(23.0),
+                eng_kind(27.0)
+            ),
+            (0.0, 1.0, 2.0, 7.0, -1.0)
         );
         assert_eq!(eng_glide_frames(), 240.0);
         for bad in [0.0, 128.5, 129.0, -1.0, f64::INFINITY] {
@@ -336,7 +362,7 @@ mod tests {
         }
         assert_eq!(eng_render(128.0), 1.0);
         assert_eq!(eng_frame(), 128.0);
-        assert_eq!(eng_event(0.0, 23.0, 0.0, 1.0), 0.0);
+        assert_eq!(eng_event(0.0, 27.0, 0.0, 1.0), 0.0);
         assert_eq!(eng_event(0.0, 0.5, 1.0, 1.0), 0.0);
         assert_eq!(eng_event(-1.0, 1.0, 0.0, 1.0), 0.0);
         assert_eq!(eng_event(0.0, 1.0, 0.0, 1.0), 1.0);
@@ -362,7 +388,10 @@ mod tests {
         assert_eq!(eng_quantize(0.5), 16384.0);
         assert_eq!(eng_quantize(-1.5 / 32768.0), -2.0);
         assert_eq!(eng_quantize(f64::NAN), 0.0);
-        assert_eq!(eng_readings_len(), 1.0 + 4.0 * 23.0);
+        assert_eq!(
+            eng_readings_len(),
+            1.0 + (web_audio_kit::READING_STRIDE * 27) as f64
+        );
         assert_ne!(eng_readings(), 0.0);
         assert_ne!(eng_material(48_000.0, 100.0), 0.0);
         assert!(eng_bench(48_000.0, 0.0).is_finite() && eng_bench(48_000.0, 2.0).is_finite());

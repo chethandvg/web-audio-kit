@@ -17,6 +17,7 @@
  * @property {number} splits
  * @property {number} crossfaders
  * @property {number} limiters
+ * @property {number} filters
  * @property {number} trackMinutes The longest stereo track a deck holds: the memory per track.
  * @property {number} chunkSamples 16-bit samples per loading chunk (at most 32768).
  * @property {number} loadWindow Chunks in flight while a track loads.
@@ -34,17 +35,21 @@
  * phone held eight 5-minute tracks in the memory test). `small` is for devices
  * that report 4 GB of memory or less; its values are a guess until such a
  * device is measured. No iPhone has been measured: it gets `standard` until
- * Soundcheck results from one arrive, and then a value here changes.
+ * Soundcheck results from one arrive, and then a value here changes. The
+ * blocks of each kind must hold every level of the app that fits the row's
+ * decks (Patchdeck's tests count them): `standard` the four-deck level, with
+ * two gains per channel and one for the master (9), `small` the two-deck ones (5).
  * @type {Readonly<Record<'standard' | 'small', Readonly<DeviceSettings>>>}
  */
 export const SETTINGS = Object.freeze({
   standard: Object.freeze({
     decks: 4,
     tones: 2,
-    gains: 8,
+    gains: 9,
     splits: 4,
     crossfaders: 2,
     limiters: 2,
+    filters: 4,
     trackMinutes: 10,
     chunkSamples: 32768,
     loadWindow: 16,
@@ -57,10 +62,11 @@ export const SETTINGS = Object.freeze({
   small: Object.freeze({
     decks: 2,
     tones: 1,
-    gains: 4,
+    gains: 5,
     splits: 2,
     crossfaders: 1,
     limiters: 1,
+    filters: 2,
     trackMinutes: 6,
     chunkSamples: 16384,
     loadWindow: 8,
@@ -115,8 +121,8 @@ export const samplesOf = (frames, channels) => frames * Math.min(2, channels);
  * @returns {import('./host.js').Limits}
  */
 export function engineLimits(s, sampleRate) {
-  const { decks, tones, gains, splits, crossfaders, limiters } = s;
-  return { decks, tones, gains, splits, crossfaders, limiters, trackSamples: Math.round(s.trackMinutes * 60 * sampleRate * 2) };
+  const { decks, tones, gains, splits, crossfaders, limiters, filters } = s;
+  return { decks, tones, gains, splits, crossfaders, limiters, filters, trackSamples: Math.round(s.trackMinutes * 60 * sampleRate * 2) };
 }
 
 function storage() {

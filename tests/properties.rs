@@ -19,6 +19,7 @@ fn small() -> Limits {
         splits: 2,
         crossfaders: 1,
         limiters: 1,
+        filters: 1,
         track_samples: 1 << 20,
     }
 }
@@ -37,6 +38,7 @@ fn random_message(rng: &mut SplitMix64, limits: &Limits, frames: u64) -> Message
     let value = match control {
         Control::InA | Control::InB => (rng.next_u64() % (blocks as u64 + 1)) as f64 - 1.0,
         Control::Seek => rng.uniform(0.0, 60_000.0),
+        Control::Shift => rng.uniform(-60_000.0, 60_000.0),
         Control::Present | Control::On | Control::Play => (rng.next_u64() % 4).min(1) as f64,
         _ if s.whole => (s.min + (rng.next_u64() % (s.max - s.min + 1.0) as u64) as f64).min(s.max),
         _ => rng.uniform(s.min, s.max),

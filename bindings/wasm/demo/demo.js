@@ -197,6 +197,15 @@ wak.live = async () => {
   await step('switch the split off', () => rig.switch(split, false));
   await step('insert a limiter after the crossfader', () => (lim = rig.insert('limiter', ids.xf)));
   const limOn = engine.reading(lim);
+  // A filter after the tone: in the middle it passes the tone; turned to a low-pass at 80 Hz it
+  // takes the tone down; turned across the middle to a high-pass, then removed.
+  let filter = -1;
+  await step('insert a filter after the tone', () => (filter = rig.insert('filter', ids.tone)));
+  const filterOpen = /** @type {any} */ (engine.reading(filter)).mid;
+  await step('turn it to a low-pass at 80 Hz', () => rig.set(filter, 'filter', -0.8));
+  const filterShut = /** @type {any} */ (engine.reading(filter)).mid;
+  await step('turn it across the middle to a high-pass', () => rig.set(filter, 'filter', 0.3));
+  await step('remove the filter', () => rig.remove(filter));
   // Two operations in one go on the same blocks: the gain lands after the split's removal rewires its reader.
   let swap = -1;
   await step('remove the split and at once put a gain in its place', () => {
@@ -212,7 +221,7 @@ wak.live = async () => {
   await step('remove the limiter', () => rig.remove(lim));
   await sleep(100);
   const stats = await engine.stats();
-  return { log, splitLevel: splitOn && splitOn.mid, splitAfter: engine.reading(split), limiterLevel: limOn && limOn.mid, swapLevel, refused: engine.refused, rejected: engine.rejected, stats, present: rig.blocks.filter((b) => b.present).length };
+  return { log, splitLevel: splitOn && splitOn.mid, splitAfter: engine.reading(split), limiterLevel: limOn && limOn.mid, filterOpen, filterShut, swapLevel, refused: engine.refused, rejected: engine.rejected, stats, present: rig.blocks.filter((b) => b.present).length };
 };
 
 /**

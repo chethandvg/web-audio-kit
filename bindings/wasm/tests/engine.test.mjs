@@ -5,7 +5,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { BLOCK, CHUNK_SAMPLES, CONTROLS, DEFAULT_LIMITS, GLIDE_SECONDS, KINDS, READING_STRIDE } from '../js/table.js';
-import { pcm16, quantize, toEvent } from '../js/host.js';
+import { Engine, pcm16, quantize, toEvent } from '../js/host.js';
 import { bytes, instance, module } from './wasm.mjs';
 
 test('the module has no imports and only plain exports', () => {
@@ -23,7 +23,7 @@ test('the table agrees with the engine', () => {
   assert.equal(x.eng_readings_len(), 1 + READING_STRIDE * x.eng_blocks());
   // The layout: the output, then each kind as many times as the limits say.
   const want = ['output'];
-  for (const [kind, key] of [['deck', 'decks'], ['tone', 'tones'], ['gain', 'gains'], ['split', 'splits'], ['crossfader', 'crossfaders'], ['limiter', 'limiters']]) {
+  for (const [kind, key] of [['deck', 'decks'], ['tone', 'tones'], ['gain', 'gains'], ['split', 'splits'], ['crossfader', 'crossfaders'], ['limiter', 'limiters'], ['filter', 'filters']]) {
     for (let i = 0; i < DEFAULT_LIMITS[key]; i++) want.push(kind);
   }
   assert.deepEqual(e.layout, want);
@@ -56,4 +56,51 @@ test('the page rounds to 16 bits exactly as the engine does', () => {
   assert.equal(differ.length, 0, `${differ.length} of ${values.length} differ, e.g. ${differ.slice(0, 3)}`);
   assert.deepEqual([...pcm16([new Float32Array([0.5, -1]), new Float32Array([1, 0])])], [16384, 32767, -32768, 0]);
   console.log(`${values.length} values rounded the same`);
+});
+
+test('the host holds each block\'s largest peak until it is asked for, and gives the whole level', () => {
+  /** @type {any} */
+  const port = { postMessage() {}, onmessage: null };
+  const engine = new Engine(/** @type {any} */ ({ port }), 'module');
+  port.onmessage({ data: { type: 'probe', kinds: [0, 3], glideFrames: 240 } });
+  /** A reading of two blocks: block 1's peak and RMS level. @param {number} peak @param {number} rms */
+  const reading = (peak, rms) => {
+    const v = new Float64Array(1 + 2 * READING_STRIDE);
+    v[1 + READING_STRIDE + 4] = peak;
+    v[1 + READING_STRIDE + 5] = rms;
+    return v;
+  };
+  // Three readings arrive between two frames of the page; the clip is in the middle one.
+  for (const peak of [0.5, 1.3, 0.7]) port.onmessage({ data: { type: 'r', v: reading(peak, 0.25), refused: 0, rejected: 0 } });
+  assert.equal(engine.reading(1)?.peak, 0.7, 'the latest reading');
+  assert.equal(engine.reading(1)?.rms, 0.25);
+  assert.equal(engine.peak(1), 1.3, 'the largest since the last ask');
+  assert.equal(engine.peak(1), 1.3, 'asked again before a new reading: the same');
+  assert.equal(engine.peak(7), 0, 'a block the readings do not hold');
+  port.onmessage({ data: { type: 'r', v: reading(0.4, 0.2), refused: 0, rejected: 0 } });
+  assert.equal(engine.peak(1), 0.4, 'the clip was taken: the next reading alone');
+});
+
+test('the host gives each band\'s level over all readings since the last take, so a slow page still sees every beat', () => {
+  /** @type {any} */
+  const port = { postMessage() {}, onmessage: null };
+  const engine = new Engine(/** @type {any} */ ({ port }), 'module');
+  port.onmessage({ data: { type: 'probe', kinds: [0, 3], glideFrames: 240 } });
+  /** A reading of two blocks, block 1's three band levels. @param {number[]} bands */
+  const reading = (bands) => {
+    const v = new Float64Array(1 + 2 * READING_STRIDE);
+    v.set(bands, 1 + READING_STRIDE);
+    return v;
+  };
+  // Four readings between two frames: a beat in the second only. The latest alone would show silence.
+  for (const low of [0, 0.4, 0, 0]) port.onmessage({ data: { type: 'r', v: reading([low, 0.1, 0]), refused: 0, rejected: 0 } });
+  assert.equal(engine.reading(1)?.low, 0, 'the latest reading misses the beat');
+  const m = engine.mean(1);
+  assert.ok(Math.abs(m.low - 0.2) < 1e-12 && Math.abs(m.mid - 0.1) < 1e-12 && m.high === 0, `power mean: ${JSON.stringify(m)}`);
+  assert.deepEqual(engine.mean(1), m, 'asked again before a new reading: the same');
+  assert.equal(engine.peak(1), 0, 'one take serves the peak too');
+  assert.deepEqual(engine.mean(7), { low: 0, mid: 0, high: 0 }, 'a block the readings do not hold');
+  port.onmessage({ data: { type: 'r', v: reading([0.3, 0, 0]), refused: 0, rejected: 0 } });
+  assert.equal(engine.peak(1), 0, 'the peak takes first');
+  assert.equal(engine.mean(1).low, 0.3, 'and the mean is the one from that take: the next reading alone');
 });

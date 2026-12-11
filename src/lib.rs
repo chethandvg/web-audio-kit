@@ -11,10 +11,12 @@
 //! `claims.yaml` says how it is known; the README lists them.
 //!
 //! * **Blocks** ([`Kind`]): the output, decks, tones, gains, three-band splits,
-//!   crossfaders and limiters. All their sound maths comes from
+//!   crossfaders, limiters and DJ filters. All their sound maths comes from
 //!   [mixing-core](https://github.com/chethandvg/mixing-core): the split
-//!   (`ThreeBandEq`), the crossfader, the limiter, and the deck's `Player` and
-//!   `Playhead` (exact position accounting).
+//!   (`ThreeBandEq`), the crossfader, the limiter, the filter (`DjFilter`), and
+//!   the deck's `Player` and `Playhead` (exact position accounting). One rule
+//!   is the engine's own until mixing-core has it: a jump of the filter is a
+//!   crossfade to a second filter set at the new place.
 //! * **One message format** ([`Message`]): "set this control of this block to
 //!   this value, at this frame". Adding, removing, switching off and wiring
 //!   are controls too ([`Control`]).
@@ -25,7 +27,8 @@
 //!   `RAMP_SECONDS`); a block is added off (its output is exactly its input)
 //!   and fades in, and is removed only once it is off and nothing reads it.
 //! * **Readings** ([`Engine::readings`]): per block the level of the low, mid
-//!   and high band of its output, and a deck's place in its track.
+//!   and high band of its output, a deck's place in its track, the peak, the
+//!   level of the whole output, and the level of its left and right channel.
 //!
 //! ```
 //! use web_audio_kit::{Control, Engine, Kind, Limits, Message};

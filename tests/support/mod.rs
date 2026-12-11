@@ -41,6 +41,7 @@ pub fn parse(text: &str) -> Result<Script, String> {
                 "splits" => limits.splits = n,
                 "crossfaders" => limits.crossfaders = n,
                 "limiters" => limits.limiters = n,
+                "filters" => limits.filters = n,
                 "trackSamples" => limits.track_samples = n,
                 _ => return Err(format!("unknown limit {k}")),
             }

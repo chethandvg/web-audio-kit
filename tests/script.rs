@@ -9,7 +9,7 @@ mod support;
 
 use signal_core::SplitMix64;
 use support::{Script, script};
-use web_audio_kit::{Control, Engine, Kind, Limits, Message, describe};
+use web_audio_kit::{Control, Engine, Kind, Limits, Message, READING_STRIDE, describe};
 
 fn rms(x: &[f32]) -> f64 {
     (x.iter().map(|&v| f64::from(v).powi(2)).sum::<f64>() / x.len() as f64).sqrt()
@@ -89,7 +89,8 @@ fn readings_name_the_right_band_and_the_place() {
         e.render_into(12_000, &mut Vec::new());
         e.readings(&mut r);
         assert_eq!(r[0], 36_000.0);
-        let levels = &r[1 + 4 * tone..4 + 4 * tone];
+        let at = 1 + READING_STRIDE * tone;
+        let levels = &r[at..at + 3];
         for (b, &v) in levels.iter().enumerate() {
             if b != band {
                 assert!(levels[band] > 10.0 * v, "{hz} Hz: {levels:?}");
@@ -106,8 +107,90 @@ fn readings_name_the_right_band_and_the_place() {
     e.render_into(4800, &mut Vec::new());
     let mut r = vec![0.0; e.reading_len()];
     e.readings(&mut r);
-    assert_eq!(r[1 + 4 + 3], e.position(1).unwrap());
+    assert_eq!(r[1 + READING_STRIDE + 3], e.position(1).unwrap());
     assert_eq!(e.position(1), Some(4800.0 * 1.02));
+}
+
+/// An engine at 48 kHz whose first deck holds `seconds` of a 44.1 kHz track
+/// (so it moves 44100/48000 track frames a frame, times its rate) and is added; `playing` starts it.
+fn one_deck(seconds: usize, playing: bool) -> (Engine, usize) {
+    let mut e = Engine::new(48_000, Limits::DEFAULT).unwrap();
+    let deck = Limits::DEFAULT.first(Kind::Deck);
+    let frames = seconds * 44_100;
+    assert!(e.load(deck, frames, 1, 44_100.0));
+    assert!(e.append(deck, &vec![1000; frames]));
+    let play = f64::from(u8::from(playing));
+    for (control, value) in [
+        (Control::Present, 1.0),
+        (Control::Rate, 1.03),
+        (Control::Play, play),
+    ] {
+        assert!(e.send(Message {
+            frame: 0,
+            block: deck,
+            control,
+            value
+        }));
+    }
+    (e, deck)
+}
+
+fn at(frame: u64, block: usize, control: Control, value: f64) -> Message {
+    Message {
+        frame,
+        block,
+        control,
+        value,
+    }
+}
+
+/// webaudio:SHIFT: a shift moves the place by exactly its amount, counted from
+/// where the deck is at the jump, so it does not matter when the message lands.
+#[test]
+fn a_shift_moves_the_place_by_its_amount_whenever_it_lands() {
+    let d = 12_345.678;
+    let (mut reference, deck) = one_deck(20, true);
+    reference.render_into(240_000, &mut Vec::new());
+    let unmoved = reference.position(deck).unwrap();
+    for frame in [1_000, 3_333, 100_000] {
+        let (mut e, _) = one_deck(20, true);
+        assert!(e.send(at(frame, deck, Control::Shift, d)));
+        e.render_into(240_000, &mut Vec::new());
+        let moved = e.position(deck).unwrap() - unmoved;
+        println!("a shift landing at frame {frame}: moved {moved} track frames (asked {d})");
+        assert!(
+            (moved - d).abs() < 1e-6,
+            "landing at {frame}: moved {moved}"
+        );
+        assert_eq!(e.refused(), 0);
+    }
+    // A stopped deck moves at once; a move past the start stops there.
+    let (mut e, _) = one_deck(20, false);
+    e.render_into(1_000, &mut Vec::new());
+    assert!(e.send(at(1_000, deck, Control::Shift, 500.25)));
+    e.render_into(10, &mut Vec::new());
+    assert_eq!(e.position(deck), Some(500.25));
+    assert!(e.send(at(1_010, deck, Control::Shift, -9_000.0)));
+    e.render_into(10, &mut Vec::new());
+    assert_eq!(e.position(deck), Some(0.0));
+    // While a playing deck fades out: a seek then a shift lands at the seek's
+    // place plus the shift; a shift then a seek lands at the seek's place.
+    for (first, second, want) in [
+        ((Control::Seek, 30_000.0), (Control::Shift, 700.0), 30_700.0),
+        ((Control::Shift, 700.0), (Control::Seek, 30_000.0), 30_000.0),
+    ] {
+        let (mut e, _) = one_deck(20, true);
+        e.render_into(48_000, &mut Vec::new());
+        assert!(e.send(at(48_000, deck, first.0, first.1)));
+        assert!(e.send(at(48_001, deck, second.0, second.1)));
+        e.render_into(e.glide_frames() as usize + 2, &mut Vec::new());
+        let place = e.position(deck).unwrap();
+        // Two frames after the fade-out the deck has moved two frames' worth (under 2) from where it jumped to.
+        assert!(
+            place >= want && place < want + 2.0,
+            "{first:?} then {second:?}: {place}, want {want}"
+        );
+    }
 }
 
 #[test]

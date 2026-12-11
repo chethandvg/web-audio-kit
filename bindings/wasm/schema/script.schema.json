@@ -22,6 +22,7 @@
         "splits": { "type": "integer", "minimum": 0, "description": "splits" },
         "crossfaders": { "type": "integer", "minimum": 0, "description": "crossfaders" },
         "limiters": { "type": "integer", "minimum": 0, "description": "limiters" },
+        "filters": { "type": "integer", "minimum": 0, "description": "DJ filters" },
         "trackSamples": { "type": "integer", "minimum": 0, "description": "the most 16-bit samples one deck may hold" }
       }
     },

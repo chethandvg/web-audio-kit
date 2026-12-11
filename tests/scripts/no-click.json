@@ -1,8 +1,8 @@
 {
   "$schema": "../../bindings/wasm/schema/script.schema.json",
-  "description": "A 440 Hz tone at level 0.5 through a gain to the output. Blocks are added 30 frames after each multiple of 12000, so that the tones are not at a zero crossing then. They are added, switched off and on, and removed while it plays: split 15, limiter 21, the gain 7, crossfader 19 and the tone 5 itself. Removal is the host's order: off, then one glide (240 frames at 48 kHz) later the wiring goes round the block and it is removed. At frame 180000 a second tone (6, 1 kHz, level 0.3, through gain 8) sounds unheard, and blocks with two sounding inputs are added where the output heard only the first: crossfader 20 (start 1, so that it fades in from input a), moved, then removed with the output taking both its inputs; and gain 9 as a two-way mixer (start 1). Then the tone comes back (276030), gain 9 is removed with the output taking both its inputs, one on each port, and crossfader 20 is added between those two where the output summed them on its two ports (at 300430, where they sum to about -0.51, so that hearing them twice would be a large jump): it starts from both inputs (its dry input, so no start), the output reads it on in_a and in_b is cleared in the same frame; then it is removed again. Default limits: 0 output, 1-4 decks, 5-6 tones, 7-14 gains, 15-18 splits, 19-20 crossfaders, 21-22 limiters.",
+  "description": "A 440 Hz tone at level 0.5 through a gain to the output. Blocks are added 30 frames after each multiple of 12000, so that the tones are not at a zero crossing then. They are added, switched off and on, and removed while it plays: split 15, limiter 21, the gain 7, crossfader 19 and the tone 5 itself. Removal is the host's order: off, then one glide (240 frames at 48 kHz) later the wiring goes round the block and it is removed. At frame 180000 a second tone (6, 1 kHz, level 0.3, through gain 8) sounds unheard, and blocks with two sounding inputs are added where the output heard only the first: crossfader 20 (start 1, so that it fades in from input a), moved, then removed with the output taking both its inputs; and gain 9 as a two-way mixer (start 1). Then the tone comes back (276030), gain 9 is removed with the output taking both its inputs, one on each port, and crossfader 20 is added between those two where the output summed them on its two ports (at 300430, where they sum to about -0.51, so that hearing them twice would be a large jump): it starts from both inputs (its dry input, so no start), the output reads it on in_a and in_b is cleared in the same frame; then it is removed again. Last, with both tones sounding, filter 23 is added between the tone and gain 7 (in the middle, where it passes the sound unchanged), moved to a low-pass (-0.6, 317 Hz), given some Edge (0.2), switched off, moved while off through the middle to a high-pass (0.6, 1.26 kHz), switched on, and removed. Default limits: 0 output, 1-4 decks, 5-6 tones, 7-14 gains, 15-18 splits, 19-20 crossfaders, 21-22 limiters, 23-26 filters.",
   "sampleRate": 48000,
-  "frames": 324000,
+  "frames": 408000,
   "messages": [
     { "frame": 0, "block": 5, "control": "present", "value": 1 },
     { "frame": 0, "block": 5, "control": "freq", "value": 440 },
@@ -89,6 +89,18 @@
     { "frame": 312030, "block": 20, "control": "on", "value": 0 },
     { "frame": 312270, "block": 0, "control": "in_a", "value": 19 },
     { "frame": 312270, "block": 0, "control": "in_b", "value": 8 },
-    { "frame": 312270, "block": 20, "control": "present", "value": 0 }
+    { "frame": 312270, "block": 20, "control": "present", "value": 0 },
+
+    { "frame": 324030, "block": 23, "control": "present", "value": 1 },
+    { "frame": 324030, "block": 23, "control": "in_a", "value": 5 },
+    { "frame": 324030, "block": 7, "control": "in_a", "value": 23 },
+    { "frame": 336030, "block": 23, "control": "filter", "value": -0.6 },
+    { "frame": 348030, "block": 23, "control": "edge", "value": 0.2 },
+    { "frame": 360030, "block": 23, "control": "on", "value": 0 },
+    { "frame": 372030, "block": 23, "control": "filter", "value": 0.6 },
+    { "frame": 384030, "block": 23, "control": "on", "value": 1 },
+    { "frame": 396030, "block": 23, "control": "on", "value": 0 },
+    { "frame": 396270, "block": 7, "control": "in_a", "value": 5 },
+    { "frame": 396270, "block": 23, "control": "present", "value": 0 }
   ]
 }

@@ -16,12 +16,12 @@ test('every row of the settings table has the same keys and sane values', () => 
   const keys = Object.keys(SETTINGS.standard).sort();
   for (const [name, row] of Object.entries(SETTINGS)) {
     assert.deepEqual(Object.keys(row).sort(), keys, name);
-    assert.ok(row.chunkSamples <= CHUNK_SAMPLES && row.decks >= 1 && row.gains >= row.decks, name);
+    assert.ok(row.chunkSamples <= CHUNK_SAMPLES && row.decks >= 1 && row.gains >= row.decks && row.filters >= row.decks, name);
     assert.ok(row.offsetRangeMs[0] <= 0 && row.offsetRangeMs[1] >= 0 && row.memoryGB > 0, name);
-    const blocks = 1 + row.decks + row.tones + row.gains + row.splits + row.crossfaders + row.limiters;
+    const blocks = 1 + row.decks + row.tones + row.gains + row.splits + row.crossfaders + row.limiters + row.filters;
     assert.ok(blocks <= 64, name);
   }
-  assert.deepEqual(engineLimits(SETTINGS.standard, 48000), { decks: 4, tones: 2, gains: 8, splits: 4, crossfaders: 2, limiters: 2, trackSamples: 57600000 });
+  assert.deepEqual(engineLimits(SETTINGS.standard, 48000), { decks: 4, tones: 2, gains: 9, splits: 4, crossfaders: 2, limiters: 2, filters: 4, trackSamples: 57600000 });
 });
 
 test('the kind of device comes from what it reports, and the offset from the device', () => {

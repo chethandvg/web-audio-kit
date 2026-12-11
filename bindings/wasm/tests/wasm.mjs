@@ -14,7 +14,7 @@ const KIND_NAMES = Object.keys(KINDS);
 export function instance(sampleRate, limits) {
   const x = new WebAssembly.Instance(module, {}).exports;
   const l = limits;
-  if (!x.eng_init(sampleRate, l.decks, l.tones, l.gains, l.splits, l.crossfaders, l.limiters, l.trackSamples)) throw new Error('eng_init refused');
+  if (!x.eng_init(sampleRate, l.decks, l.tones, l.gains, l.splits, l.crossfaders, l.limiters, l.filters, l.trackSamples)) throw new Error('eng_init refused');
   const engine = {
     x,
     layout: Array.from({ length: x.eng_blocks() }, (_, b) => KIND_NAMES[x.eng_kind(b)]),

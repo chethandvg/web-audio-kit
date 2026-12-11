@@ -38,7 +38,7 @@ class EngineProcessor extends AudioWorkletProcessor {
     const module = o.module ?? new WebAssembly.Module(o.bytes);
     const x = (this.x = new WebAssembly.Instance(module, {}).exports);
     const l = o.limits;
-    if (!x.eng_init(sampleRate, l.decks, l.tones, l.gains, l.splits, l.crossfaders, l.limiters, l.trackSamples)) {
+    if (!x.eng_init(sampleRate, l.decks, l.tones, l.gains, l.splits, l.crossfaders, l.limiters, l.filters, l.trackSamples)) {
       throw new Error('the engine refused its setup (sample rate or limits)');
     }
     // Room for tracks, set up before the first block: loading a track up to

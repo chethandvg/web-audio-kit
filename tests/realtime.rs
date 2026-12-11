@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Chethan Dandebala Venkatarama
 
 //! webaudio:REALTIME: rendering, messages (adding, removing, switching off,
-//! wiring) and readings request no memory; loading a track requests none when
+//! wiring, a filter swept across its middle) and readings request no memory; loading a track requests none when
 //! room was set up, and otherwise one 64 KB piece at a time. One test in this
 //! file, because the allocation counter replaces the allocator of the whole binary.
 
@@ -14,6 +14,7 @@ fn the_audio_thread_calls_request_no_memory() {
     let limits = Limits::DEFAULT;
     let rig = TwoDecks::ids(&limits).unwrap();
     let (tone, split) = (limits.first(Kind::Tone), limits.first(Kind::Split) + 2);
+    let filter = limits.first(Kind::Filter);
     let mut e = two_deck_engine(48_000).unwrap();
     let mut readings = vec![0.0; e.reading_len()];
     let m = |frame, block, control, value| Message {
@@ -59,6 +60,22 @@ fn the_audio_thread_calls_request_no_memory() {
                 12 => &[
                     m(f, 0, Control::InB, -1.0),
                     m(f, tone, Control::Present, 0.0),
+                ],
+                // A filter goes in after deck 1, sweeps across its middle, is switched off and comes out.
+                3 => &[
+                    m(f, filter, Control::Present, 1.0),
+                    m(f, filter, Control::InA, rig.deck[0] as f64),
+                    m(f, rig.split[0], Control::InA, filter as f64),
+                ],
+                5 => &[
+                    m(f, filter, Control::Filter, -0.5),
+                    m(f, filter, Control::Edge, 0.7),
+                ],
+                7 => &[m(f, filter, Control::Filter, 0.4)],
+                9 => &[m(f, filter, Control::On, 0.0)],
+                11 => &[
+                    m(f, rig.split[0], Control::InA, rig.deck[0] as f64),
+                    m(f, filter, Control::Present, 0.0),
                 ],
                 14 => &[m(f, rig.deck[1], Control::Seek, (i * 100) as f64)],
                 16 => &[m(f, rig.limiter, Control::On, (i % 40 / 20) as f64)],

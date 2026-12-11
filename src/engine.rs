@@ -9,8 +9,8 @@ use crate::signal::{floor_i, sin_turns};
 use crate::table::{Control, Kind};
 use crate::track::{MAX_TRACK_SAMPLES, SEG_SAMPLES, Track};
 use mixing_core::{
-    Band, Crossfader, Curve, Interpolation, LOOKAHEAD_SECONDS, Limiter, MixError, Player, Playhead,
-    RELEASE_SECONDS, Split as BandSplit, ThreeBandEq,
+    Band, Crossfader, Curve, DjFilter, Interpolation, LOOKAHEAD_SECONDS, Limiter, MixError, Player,
+    Playhead, RELEASE_SECONDS, Split as BandSplit, ThreeBandEq,
 };
 use std::collections::VecDeque;
 use std::fmt;
@@ -24,8 +24,10 @@ const BUF: usize = BLOCK * CHANNELS;
 pub const MAX_BLOCKS: usize = 64;
 /// The most messages that can wait in the queue.
 pub const EVENT_CAP: usize = 1024;
-/// Numbers per block in a reading: the low, mid and high level, then the play position.
-pub const READING_STRIDE: usize = 4;
+/// Numbers per block in a reading: the low, mid and high level, the play
+/// position, the peak (the largest absolute sample), the level of the whole
+/// output, then the level of its left and of its right channel.
+pub const READING_STRIDE: usize = 8;
 /// The largest deck speed in track frames per output frame (the rate times the
 /// track's sample rate over the engine's); faster is held at this.
 pub const MAX_SPEED: f64 = 16.0;
@@ -53,6 +55,8 @@ pub struct Limits {
     pub crossfaders: usize,
     /// Limiters.
     pub limiters: usize,
+    /// DJ filters.
+    pub filters: usize,
     /// The most 16-bit samples one deck may hold (frames times channels).
     pub track_samples: usize,
 }
@@ -68,6 +72,7 @@ impl Limits {
         splits: 4,
         crossfaders: 2,
         limiters: 2,
+        filters: 4,
         track_samples: 10 * 60 * 48_000 * 2,
     };
 
@@ -81,6 +86,7 @@ impl Limits {
             Kind::Split => self.splits,
             Kind::Crossfader => self.crossfaders,
             Kind::Limiter => self.limiters,
+            Kind::Filter => self.filters,
         }
     }
 
@@ -90,7 +96,7 @@ impl Limits {
     }
 
     /// The id of the first block of `kind`: block 0 is the output, then come
-    /// the decks, tones, gains, splits, crossfaders and limiters.
+    /// the decks, tones, gains, splits, crossfaders, limiters and filters.
     pub fn first(&self, kind: Kind) -> usize {
         Kind::ALL
             .iter()
@@ -209,7 +215,36 @@ struct Deck {
     interp: Interpolation,
     playing: bool,
     play: Glide,
-    seek: Option<f64>,
+    /// The jump a sounding deck makes once it has faded out.
+    jump: Option<Jump>,
+}
+
+/// A jump of a deck's place: `seek` goes to a place, `shift` moves by an amount.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Jump {
+    /// To this place, in track frames.
+    To(f64),
+    /// By this many track frames, from where the deck is at the jump.
+    By(f64),
+}
+
+impl Jump {
+    /// The place it lands on from `here`; a move stops at the start of the track.
+    fn from(self, here: f64) -> f64 {
+        match self {
+            Jump::To(p) => p,
+            Jump::By(d) => (here + d).clamp(0.0, crate::table::MAX_SEEK),
+        }
+    }
+
+    /// This jump, then `next` (both before the deck has faded out).
+    fn then(self, next: Jump) -> Jump {
+        match (self, next) {
+            (Jump::To(p), Jump::By(_)) => Jump::To(next.from(p)),
+            (Jump::By(a), Jump::By(b)) => Jump::By(a + b),
+            (_, Jump::To(_)) => next,
+        }
+    }
 }
 
 impl Deck {
@@ -222,14 +257,20 @@ impl Deck {
         self.playing || !self.play.rests_at(0.0)
     }
 
-    fn seek_to(&mut self, position: f64) -> bool {
+    /// The place, in track frames.
+    fn here(&self) -> f64 {
+        let (whole, frac) = self.head.position();
+        whole as f64 + frac
+    }
+
+    /// Jumps at once, or, while the deck can be heard, fades out, jumps and fades in (see `part`).
+    fn jump_by(&mut self, jump: Jump) -> bool {
         if self.sounding() {
-            // Fade out, jump, fade in (see `part`).
-            self.seek = Some(position);
+            self.jump = Some(self.jump.map_or(jump, |before| before.then(jump)));
             self.play.set(0.0);
             true
         } else {
-            self.head.seek(position).is_ok()
+            self.head.seek(jump.from(self.here())).is_ok()
         }
     }
 
@@ -263,8 +304,8 @@ impl Deck {
         }
         self.head.advance(n as u64);
         if self.play.rests_at(0.0) {
-            if let Some(p) = self.seek.take() {
-                let _ = self.head.seek(p);
+            if let Some(jump) = self.jump.take() {
+                let _ = self.head.seek(jump.from(self.here()));
                 if self.playing {
                     self.play.set(1.0);
                 }
@@ -316,6 +357,192 @@ impl Deck {
     }
 }
 
+/// The largest move of the filter control that glides; a larger one is a
+/// crossfade (see [`Filter`]). 0.1 of the control is about one octave.
+const FILTER_STEP: f64 = 0.1;
+/// Frames of the filter's input it keeps, to give the filter that takes over
+/// in a crossfade the memory of the sound so far (see [`Filter`]).
+const FILTER_PAST: usize = 4096;
+/// The older frames of those, which fade in when the memory is given.
+const FILTER_RISE: usize = FILTER_PAST / 2;
+
+/// mixing-core's DjFilter, hosted so that no move of its control clicks. A
+/// small move on one side of the middle glides, as a hand's sweep does: that is
+/// the filter's own sound. Any other move is a crossfade over the glide from the
+/// filter as it is to a second one set at the new place: old sound to new sound,
+/// as every other change of the engine. That covers a move across the middle
+/// (below it a low-pass whose cutoff falls from the top, above it a high-pass
+/// whose cutoff rises from 20 Hz: two filters one memory cannot serve, and the
+/// way between them leads through the open middle) and any move larger than
+/// [`FILTER_STEP`] (a 5 ms glide over many octaves fades a tone in or out in
+/// about 1 ms). Before it is heard, the second filter runs over the last
+/// [`FILTER_PAST`] frames of the input, so that its memory holds the sound so
+/// far, as if it had been set there all along. Until the block has heard that
+/// many frames since it was added (85 ms at 48 kHz), a move that crossfades
+/// waits for them, so that the memory is never primed from the silence before
+/// the block was there (a value given in the frame the block is added waits
+/// too, while the block fades in at the middle, where it passes its input).
+/// The crossing rule is the engine's own; mixing-core's DjFilter does not have
+/// it (README, "Open items").
+struct Filter {
+    /// Two filters: `f[live]` is heard, the other takes over in a crossfade.
+    f: [DjFilter; 2],
+    live: usize,
+    /// The control asked for.
+    want: f64,
+    /// The control the heard filter is set to.
+    at: f64,
+    /// The share of the filter taking over: rests at 1 when no crossfade runs.
+    fade: Glide,
+    /// The input's last [`FILTER_PAST`] frames, a ring whose oldest frame is at `pos`.
+    past: Box<[f64]>,
+    pos: usize,
+    /// Frames of input heard since the block was added, up to [`FILTER_PAST`].
+    heard: usize,
+}
+
+impl Filter {
+    fn new(sample_rate: u32, glide: u32) -> Result<Self, MixError> {
+        let f = DjFilter::new(sample_rate, CHANNELS)?;
+        Ok(Self {
+            f: [f.clone(), f],
+            live: 0,
+            want: 0.0,
+            at: 0.0,
+            fade: Glide::new(1.0, glide),
+            past: vec![0.0; FILTER_PAST * CHANNELS].into_boxed_slice(),
+            pos: 0,
+            heard: 0,
+        })
+    }
+
+    /// A value given in the frame the block is added (`snap`) is handled as a move from the
+    /// middle, where the block starts: it glides there, or waits for the block's memory (see
+    /// [`Filter`]), while the block fades in.
+    fn set(&mut self, v: f64) -> bool {
+        self.want = v;
+        if self.fade.left() == 0 {
+            self.aim();
+        }
+        true
+    }
+
+    /// Edge goes to both filters, so that the one taking over has it too.
+    fn set_edge(&mut self, e: f64, snap: bool) -> bool {
+        self.f.iter_mut().all(|f| {
+            let ok = f.set_edge(e).is_ok();
+            if snap {
+                f.snap();
+            }
+            ok
+        })
+    }
+
+    /// Sends the control toward `want`: a glide, or a crossfade to the other filter.
+    fn aim(&mut self) {
+        let v = self.want;
+        if v == self.at {
+            return;
+        }
+        let glides = (v > 0.0) == (self.at > 0.0) && (v - self.at).abs() <= FILTER_STEP;
+        if !glides && self.heard < FILTER_PAST {
+            return; // the crossfade waits for the block's memory (process calls this again then)
+        }
+        self.at = v;
+        if glides {
+            let _ = self.f[self.live].set_control(v);
+            return;
+        }
+        let next = &mut self.f[1 - self.live];
+        next.reset();
+        let _ = next.set_control(v);
+        next.snap();
+        // The oldest frames first: from `pos` to the end of the ring, then from its start. The
+        // older half fades in (a raised cosine), so that the memory holds no trace of a sudden start.
+        let (new, old) = self.past.split_at(self.pos * CHANNELS);
+        let k = (std::f64::consts::PI / FILTER_RISE as f64).cos();
+        let (mut prev, mut c, mut i) = (k, 1.0, 0);
+        let mut buf = [0.0; BUF];
+        for part in old.chunks(BUF).chain(new.chunks(BUF)) {
+            let b = &mut buf[..part.len()];
+            b.copy_from_slice(part);
+            for frame in b
+                .chunks_exact_mut(CHANNELS)
+                .take(FILTER_RISE.saturating_sub(i))
+            {
+                let w = 0.5 * (1.0 - c);
+                frame.iter_mut().for_each(|v| *v *= w);
+                (prev, c, i) = (c, 2.0 * k * c - prev, i + 1);
+            }
+            let _ = next.process(b);
+        }
+        self.fade.reset(0.0);
+        self.fade.set(1.0);
+    }
+
+    /// Keeps `x`, the input about to be filtered, in the ring.
+    fn remember(&mut self, mut x: &[f64]) {
+        while !x.is_empty() {
+            let at = self.pos * CHANNELS;
+            let n = x.len().min(self.past.len() - at);
+            self.past[at..at + n].copy_from_slice(&x[..n]);
+            self.pos = (self.pos + n / CHANNELS) % FILTER_PAST;
+            self.heard = (self.heard + n / CHANNELS).min(FILTER_PAST);
+            x = &x[n..];
+        }
+    }
+
+    fn process(&mut self, buf: &mut [f64]) -> Result<(), MixError> {
+        // A move that waits for the block's memory starts on the very frame the memory is full,
+        // whatever the block size.
+        let mut at = 0;
+        if self.fade.left() == 0 && self.want != self.at && self.heard < FILTER_PAST {
+            let n = ((FILTER_PAST - self.heard) * CHANNELS).min(buf.len());
+            let first = &mut buf[..n];
+            self.remember(first);
+            self.f[self.live].process(first)?;
+            at = n;
+            self.aim();
+        }
+        while self.fade.left() > 0 && at < buf.len() {
+            let n = (self.fade.left() as usize).min((buf.len() - at) / CHANNELS) * CHANNELS;
+            let old = &mut buf[at..at + n];
+            self.remember(old);
+            let mut new = [0.0; BUF];
+            let new = &mut new[..n];
+            new.copy_from_slice(old);
+            let [a, b] = &mut self.f;
+            let (heard, next) = if self.live == 0 { (a, b) } else { (b, a) };
+            heard.process(old)?;
+            next.process(new)?;
+            for (o, w) in old
+                .chunks_exact_mut(CHANNELS)
+                .zip(new.chunks_exact(CHANNELS))
+            {
+                let g = self.fade.next_value();
+                for c in 0..CHANNELS {
+                    o[c] += g * (w[c] - o[c]);
+                }
+            }
+            at += n;
+            if self.fade.left() == 0 {
+                self.live = 1 - self.live;
+                self.aim();
+            }
+        }
+        let rest = &mut buf[at..];
+        self.remember(rest);
+        self.f[self.live].process(rest)
+    }
+
+    fn clear(&mut self) {
+        self.f.iter_mut().for_each(DjFilter::reset);
+        self.fade.reset(1.0);
+        self.past.fill(0.0);
+        (self.live, self.want, self.at, self.pos, self.heard) = (0, 0.0, 0.0, 0, 0);
+    }
+}
+
 enum Unit {
     Output,
     Tone(Tone),
@@ -325,6 +552,7 @@ enum Unit {
     Crossfader(Box<Crossfader>),
     /// The limiter and, once removed, the silent frames fed to it since ([`AT_REST`] when done).
     Limiter(Box<Limiter>, usize),
+    Filter(Box<Filter>),
 }
 
 const BANDS: [Band; 3] = [Band::Low, Band::Mid, Band::High];
@@ -346,7 +574,7 @@ impl Unit {
                 interp: Interpolation::Cubic,
                 playing: false,
                 play: Glide::new(0.0, glide),
-                seek: None,
+                jump: None,
             })),
             Kind::Gain => Unit::Gain(Glide::new(1.0, glide)),
             Kind::Split => Unit::Split(Box::new(ThreeBandEq::new(sample_rate, CHANNELS)?)),
@@ -361,6 +589,7 @@ impl Unit {
                 )?),
                 AT_REST,
             ),
+            Kind::Filter => Unit::Filter(Box::new(Filter::new(sample_rate, glide)?)),
         })
     }
 
@@ -383,7 +612,7 @@ impl Unit {
             }
             (Unit::Deck(d), Control::Play) => {
                 d.playing = v == 1.0;
-                if d.seek.is_none() {
+                if d.jump.is_none() {
                     glide(&mut d.play);
                 }
                 true
@@ -392,7 +621,9 @@ impl Unit {
                 d.rate = v;
                 d.head.set_rate(d.speed()).is_ok()
             }
-            (Unit::Deck(d), Control::Seek) => d.seek_to(v),
+            (Unit::Deck(d), Control::Seek) => d.jump_by(Jump::To(v)),
+            // A move by nothing is no jump (the default, set when a block is added, is 0).
+            (Unit::Deck(d), Control::Shift) => v == 0.0 || d.jump_by(Jump::By(v)),
             (Unit::Deck(d), Control::Interp) => {
                 d.interp = if v == 0.0 {
                     Interpolation::Linear
@@ -424,6 +655,8 @@ impl Unit {
                 }
                 ok
             }
+            (Unit::Filter(f), Control::Filter) => f.set(v),
+            (Unit::Filter(f), Control::Edge) => f.set_edge(v, snap),
             (Unit::Crossfader(x), Control::Curve) => {
                 x.set_curve(if v == 0.0 {
                     Curve::Smooth
@@ -445,12 +678,13 @@ impl Unit {
         match self {
             Unit::Tone(t) => t.phase = 0.0,
             Unit::Deck(d) => {
-                d.seek = None;
+                d.jump = None;
                 d.playing = false;
                 d.play.reset(0.0);
                 let _ = d.head.seek(0.0);
             }
             Unit::Split(eq) => eq.reset(),
+            Unit::Filter(f) => f.clear(),
             _ => {}
         }
     }
@@ -468,6 +702,10 @@ struct Slot {
     out: [f64; BUF],
     meter: BandSplit,
     level: [f64; 3],
+    /// The largest absolute sample of the output since the last reading.
+    peak: f64,
+    /// The sum of the squares of each channel of the output since the last reading.
+    power: [f64; CHANNELS],
     unit: Unit,
 }
 
@@ -500,6 +738,12 @@ pub struct Engine {
     pub out: [[f32; BLOCK]; 2],
 }
 
+/// An effect that works in place: `w` takes the dry input, then `process` runs on it.
+fn through(w: &mut [f64], dry: &[f64], process: impl FnOnce(&mut [f64]) -> Result<(), MixError>) {
+    w.copy_from_slice(dry);
+    let _ = process(w);
+}
+
 /// Copies `src` into `dst`, or silence when there is no source.
 fn gather(dst: &mut [f64], src: Option<&[f64]>) {
     match src {
@@ -530,6 +774,8 @@ impl Engine {
                 out: [0.0; BUF],
                 meter: BandSplit::new(sample_rate, CHANNELS)?,
                 level: [0.0; 3],
+                peak: 0.0,
+                power: [0.0; CHANNELS],
                 unit: Unit::new(kind, sample_rate, &limits, glide)?,
             });
         }
@@ -738,7 +984,7 @@ impl Engine {
             return false;
         };
         d.ratio = ratio;
-        d.seek = None;
+        d.jump = None;
         let placed = d.head.seek(0.0).is_ok() && d.head.set_rate(d.speed()).is_ok();
         placed && d.track.start(frames, channels)
     }
@@ -804,8 +1050,13 @@ impl Engine {
 
     /// Takes the readings since the last take into `out` (at least
     /// [`Engine::reading_len`] long): the engine frame, then per block the RMS
-    /// level of the low, mid and high band of its output and, for a deck, its
-    /// play position in track frames.
+    /// level of the low, mid and high band of its output, for a deck its play
+    /// position in track frames (0 for other kinds), the largest absolute
+    /// sample of its output (above 1 is over full scale), the RMS level of its
+    /// whole output, and the RMS level of its left and of its right channel
+    /// (a master's two meters). The bands' powers do not add up to the whole
+    /// where two bands overlap (each carries half the sound at a crossover), so
+    /// the whole is measured on its own.
     pub fn readings(&mut self, out: &mut [f64]) {
         if out.len() < self.reading_len() {
             return;
@@ -828,6 +1079,11 @@ impl Engine {
                 }
                 _ => 0.0,
             };
+            r[4] = std::mem::take(&mut slot.peak);
+            let [left, right] = std::mem::take(&mut slot.power);
+            r[5] = ((left + right) / (2.0 * n)).sqrt();
+            r[6] = (left / n).sqrt();
+            r[7] = (right / n).sqrt();
         }
         self.since_reading = 0;
     }
@@ -900,6 +1156,8 @@ impl Engine {
         slot.feed.iter_mut().for_each(|f| f.reset(1.0));
         slot.meter.reset();
         slot.level = [0.0; 3];
+        slot.peak = 0.0;
+        slot.power = [0.0; CHANNELS];
         self.defaults(id);
         self.reorder();
         true
@@ -1077,17 +1335,12 @@ impl Engine {
                     o[1] = i[1] * v;
                 }
             }
-            Unit::Split(eq) => {
-                w.copy_from_slice(dry);
-                let _ = eq.process(w);
-            }
+            Unit::Split(eq) => through(w, dry, |b| eq.process(b)),
             Unit::Crossfader(x) => {
                 let _ = x.process(&s.a[..m], &s.b[..m], w);
             }
-            Unit::Limiter(l, _) => {
-                w.copy_from_slice(dry);
-                let _ = l.process(w);
-            }
+            Unit::Limiter(l, _) => through(w, dry, |b| l.process(b)),
+            Unit::Filter(f) => through(w, dry, |b| f.process(b)),
         }
         // What the block gives when off: silence for a source and the output
         // (`passes` false); for an effect its inputs, each by its weight: both
@@ -1133,6 +1386,14 @@ impl Engine {
         }
         let [b0, b1, b2] = &mut s.bands;
         let (b0, b1, b2) = (&mut b0[..m], &mut b1[..m], &mut b2[..m]);
+        let mut peak = slot.peak;
+        for frame in out.chunks_exact(CHANNELS) {
+            for (power, v) in slot.power.iter_mut().zip(frame) {
+                peak = peak.max(v.abs());
+                *power += v * v;
+            }
+        }
+        slot.peak = peak;
         if slot.meter.process(out, b0, b1, b2).is_ok() {
             for (level, band) in slot.level.iter_mut().zip([&*b0, &*b1, &*b2]) {
                 *level += 0.5 * band.iter().map(|v| v * v).sum::<f64>();

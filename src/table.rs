@@ -21,11 +21,13 @@ pub enum Kind {
     Crossfader,
     /// A brickwall limiter with look-ahead.
     Limiter,
+    /// The DJ filter: one control from low-pass through neutral to high-pass, and Edge.
+    Filter,
 }
 
 impl Kind {
     /// Every kind, in id order. Blocks are laid out in this order too, after block 0.
-    pub const ALL: [Kind; 7] = [
+    pub const ALL: [Kind; 8] = [
         Kind::Output,
         Kind::Deck,
         Kind::Tone,
@@ -33,6 +35,7 @@ impl Kind {
         Kind::Split,
         Kind::Crossfader,
         Kind::Limiter,
+        Kind::Filter,
     ];
 
     /// The kind's number.
@@ -55,6 +58,7 @@ impl Kind {
             Kind::Split => "split",
             Kind::Crossfader => "crossfader",
             Kind::Limiter => "limiter",
+            Kind::Filter => "filter",
         }
     }
 
@@ -92,6 +96,9 @@ impl Kind {
                 "Fades between input a and input b, smooth or sharp (mixing-core Crossfader)."
             }
             Kind::Limiter => "A brickwall limiter with look-ahead (mixing-core Limiter).",
+            Kind::Filter => {
+                "One control from low-pass through neutral (the sound unchanged) to high-pass, and Edge (mixing-core DjFilter)."
+            }
         }
     }
 }
@@ -158,6 +165,12 @@ pub enum Control {
     Curve,
     /// In the frame an effect is added: the inputs it starts from (bit 0 a, bit 1 b).
     Start,
+    /// Filter: -1 low-pass, 0 neutral (the sound unchanged), 1 high-pass.
+    Filter,
+    /// Filter Edge (resonance): 0 none, 1 the most.
+    Edge,
+    /// Deck: moves the place by this many track frames, counted from where it is at the jump.
+    Shift,
 }
 
 const ALL_KINDS: &[Kind] = &Kind::ALL;
@@ -168,15 +181,23 @@ const ADDABLE: &[Kind] = &[
     Kind::Split,
     Kind::Crossfader,
     Kind::Limiter,
+    Kind::Filter,
 ];
 /// The kinds that pass their dry input when off.
-const EFFECTS: &[Kind] = &[Kind::Gain, Kind::Split, Kind::Crossfader, Kind::Limiter];
+const EFFECTS: &[Kind] = &[
+    Kind::Gain,
+    Kind::Split,
+    Kind::Crossfader,
+    Kind::Limiter,
+    Kind::Filter,
+];
 const WITH_INPUTS: &[Kind] = &[
     Kind::Output,
     Kind::Gain,
     Kind::Split,
     Kind::Crossfader,
     Kind::Limiter,
+    Kind::Filter,
 ];
 
 /// The highest block id any input may name (the engine holds at most 64 blocks).
@@ -187,7 +208,7 @@ pub const MAX_SEEK: f64 = mixing_core::MAX_POSITION;
 
 impl Control {
     /// Every control, in id order.
-    pub const ALL: [Control; 20] = [
+    pub const ALL: [Control; 23] = [
         Control::Present,
         Control::On,
         Control::InA,
@@ -208,6 +229,9 @@ impl Control {
         Control::X,
         Control::Curve,
         Control::Start,
+        Control::Filter,
+        Control::Edge,
+        Control::Shift,
     ];
 
     /// The control's number in a message.
@@ -240,6 +264,7 @@ impl Control {
         let tone: &'static [Kind] = &[Kind::Tone];
         let split: &'static [Kind] = &[Kind::Split];
         let xf: &'static [Kind] = &[Kind::Crossfader];
+        let filter: &'static [Kind] = &[Kind::Filter];
         match self {
             Control::Present => s(
                 "present",
@@ -421,6 +446,33 @@ impl Control {
                 EFFECTS,
                 "Only in the frame the block is added: what it fades in from, so that its readers hear no jump: 3 input a plus input b (its dry input), 1 input a, 2 input b, 0 silence. The inputs left out join over 5 ms once it has faded in or is switched.",
             ),
+            Control::Filter => s(
+                "filter",
+                -1.0,
+                1.0,
+                0.0,
+                false,
+                filter,
+                "Below 0 a low-pass, down to 20 Hz at -1; above 0 a high-pass, up to 20 kHz (at most 0.45 of the sample rate) at 1; even in pitch. At 0 the sound passes unchanged. Glides.",
+            ),
+            Control::Edge => s(
+                "edge",
+                0.0,
+                1.0,
+                0.0,
+                false,
+                filter,
+                "Resonance at the cutoff: 0 none (Q 0.71), 1 the most (Q 4). Glides.",
+            ),
+            Control::Shift => s(
+                "shift",
+                -MAX_SEEK,
+                MAX_SEEK,
+                0.0,
+                false,
+                deck,
+                "Move the place by this many track frames (negative: back), counted from where it is at the jump, so the move does not depend on when the message lands; a playing deck fades out, jumps and fades in. The place stops at the start of the track.",
+            ),
         }
     }
 
@@ -453,7 +505,7 @@ mod tests {
         for (i, k) in Kind::ALL.iter().enumerate() {
             assert_eq!(Kind::from_id(i as u32), Some(*k));
         }
-        assert_eq!(Control::from_id(20), None);
+        assert_eq!(Control::from_id(23), None);
         assert_eq!(Control::from_name("nope"), None);
     }
 
@@ -472,5 +524,8 @@ mod tests {
         let effects: Vec<Kind> = Kind::ALL.into_iter().filter(|k| k.off_is_dry()).collect();
         assert_eq!(effects, EFFECTS);
         assert!(Kind::Output.sums_inputs() && !Kind::Crossfader.sums_inputs());
+        assert!(Control::Filter.accepts(-1.0) && !Control::Filter.accepts(1.5));
+        assert!(Control::Edge.applies_to(Kind::Filter) && !Control::Edge.applies_to(Kind::Split));
+        assert!(Kind::Filter.off_is_dry() && Kind::Filter.sums_inputs());
     }
 }
