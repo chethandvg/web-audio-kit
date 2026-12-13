@@ -8,7 +8,7 @@
 // cannot send the cross-origin isolation headers.
 
 import { engineLimits, settings } from './device.js';
-import { CHUNK_SAMPLES, CONTROLS, KINDS, READING_STRIDE } from './table.js';
+import { CHUNK_SAMPLES, CONTROLS, KINDS, LOOP_LAYERS, READING_STRIDE, limitArgs } from './table.js';
 
 /**
  * "Set this control of this block to this value, at this frame" (schema/message.schema.json).
@@ -33,8 +33,10 @@ import { CHUNK_SAMPLES, CONTROLS, KINDS, READING_STRIDE } from './table.js';
  * @property {number} [drums] Drum machines.
  * @property {number} [synths] Synths.
  * @property {number} fx Effects units.
+ * @property {number} [loopers] Loopers.
  * @property {number} trackSamples The most 16-bit samples one deck may hold.
  * @property {number} [soundSamples] The most 16-bit samples one sound of the pads or the drum machine may hold.
+ * @property {number} [loopSamples] The most 32-bit samples one layer of a looper may hold (its room is made by Engine.room).
  */
 
 /**
@@ -51,12 +53,20 @@ import { CHUNK_SAMPLES, CONTROLS, KINDS, READING_STRIDE } from './table.js';
  * @property {number} low RMS level of the low band of the block's output.
  * @property {number} mid RMS level of the mid band.
  * @property {number} high RMS level of the high band.
- * @property {number} position A deck's place in its track, in track frames; the output's: the desk's place in beats (its clock); a drum machine's: the step it played last (0 to 15, -1 at rest); pads' and a synth's: the engine frame on which their newest hit or note began to sound (0 for other kinds).
+ * @property {number} position A deck's place in its track, in track frames; the output's: the desk's place in beats (its clock); a drum machine's: the step it played last (0 to 15, -1 at rest); pads' and a synth's: the engine frame on which their newest hit or note began to sound; a looper's: the engine frame its turn began on, or the frame the take that waits starts on (-1 with no loop) (0 for other kinds).
  * @property {number} peak The largest absolute sample of the block's output since the reading before (above 1 is over full scale).
  * @property {number} rms RMS level of the block's whole output. Where two bands overlap (at a crossover each carries half the sound) the bands' powers add to less than it, so it is measured on its own.
  * @property {number} left RMS level of the left channel of the block's output.
  * @property {number} right RMS level of its right channel.
+ * @property {number} state A looper's layers: how many it keeps (a take waiting or recording among them; a layer gliding
+ *   out is not counted), negative while the newest is that take; 0 for other kinds.
  */
+
+/**
+ * The node's second output: the master in stereo (the engine's master rows, clamped to full scale as the main
+ * output is), for a recorder on the page. Output 0 is the main output (and the headphones on channels 3 and 4).
+ */
+export const MASTER_OUTPUT = 1;
 
 /** The audio-thread module. */
 export const PROCESSOR_URL = new URL('./processor.js', import.meta.url);
@@ -94,26 +104,28 @@ export class Engine {
    * @param {object} [options] Left out, the limits and the readings per second come from this device's row of the settings table (device.js).
    * @param {Limits} [options.limits] Blocks of each kind.
    * @param {[number, number, number][]} [options.reserve] [deck, frames, channels]: room set up before the first block.
+   * @param {[number, number][]} [options.rooms] [looper, frames]: room for every layer of a looper, set up before the first block (scripts).
    * @param {Message[]} [options.messages] Queued before the first block.
    * @param {{ block: number, sound?: number, channels: number, sampleRate: number, data: Int16Array }[]} [options.preload] Tracks (and, with `sound`, sounds of pads or a drum machine) loaded before the first block (scripts).
    * @param {number} [options.readingsPerSecond]
    * @param {2 | 4} [options.channels] The node's output channels: 2, the main output (the master, or Split); 4 adds the
    *   headphones in stereo on channels 3 and 4, for a four-channel output or a second device. Connect a node of four with
    *   device.js's connectRoute: for a destination of two it picks channels 1 and 2 out (a destination that mixed four
-   *   channels down to two would add the headphones to the master).
+   *   channels down to two would add the headphones to the master). The node's second output (MASTER_OUTPUT) carries
+   *   the master in stereo.
    * @returns {Promise<Engine>}
    */
   static async create(ctx, { module, bytes }, options = {}) {
     const row = settings();
-    const { limits = engineLimits(row, ctx.sampleRate), reserve = [], messages = [], preload = [], readingsPerSecond = row.readingsPerSecond, channels = 2 } = options;
+    const { limits = engineLimits(row, ctx.sampleRate), reserve = [], rooms = [], messages = [], preload = [], readingsPerSecond = row.readingsPerSecond, channels = 2 } = options;
     await ctx.audioWorklet.addModule(PROCESSOR_URL);
     const events = messages.map(toEvent);
     /** @param {object} wasm */
     const nodeOptions = (wasm) => ({
       numberOfInputs: 0,
-      numberOfOutputs: 1,
-      outputChannelCount: [channels],
-      processorOptions: { ...wasm, limits, reserve, events, preload, readingsPerSecond },
+      numberOfOutputs: 2,
+      outputChannelCount: [channels, 2],
+      processorOptions: { ...wasm, limits: limitArgs(limits), reserve, rooms, layers: LOOP_LAYERS, events, preload, readingsPerSecond },
     });
     try {
       return new Engine(new AudioWorkletNode(ctx, 'web-audio-kit', nodeOptions({ module })), 'module');
@@ -149,6 +161,14 @@ export class Engine {
      * not the context's first; null where the audio thread does not count the context's frames (currentFrame).
      */
     this.origin = null;
+    /**
+     * The audio thread's own work as of the latest readings, in running totals that are never reset: the
+     * milliseconds its calls of process() took, and how many calls (each renders 128 frames). The load
+     * over a span is the difference of two readings: (ms1 - ms0) / (calls1 - calls0) per block. stats()
+     * leaves them as they are. The clock is the audio thread's (performance.now, or Date.now where it has
+     * none: then a call is known only to a millisecond).
+     */
+    this.work = { ms: 0, calls: 0 };
     /** @type {string[]} The kind of every block, by id. */
     this.layout = [];
     this.glideFrames = 0;
@@ -161,6 +181,7 @@ export class Engine {
         this.refused = data.refused;
         this.rejected = data.rejected;
         this.origin = data.origin ?? null;
+        this.work = { ms: data.workMs ?? 0, calls: data.workCalls ?? 0 };
       }
       for (const fn of this.listeners.get(data.type) ?? []) fn(data);
     };
@@ -253,7 +274,7 @@ export class Engine {
     const v = this.last;
     if (!v) return null;
     const o = 1 + READING_STRIDE * block;
-    return { frame: v[0], low: v[o], mid: v[o + 1], high: v[o + 2], position: v[o + 3], peak: v[o + 4], rms: v[o + 5], left: v[o + 6], right: v[o + 7] };
+    return { frame: v[0], low: v[o], mid: v[o + 1], high: v[o + 2], position: v[o + 3], peak: v[o + 4], rms: v[o + 5], left: v[o + 6], right: v[o + 7], state: v[o + 8] };
   }
 
   /**
@@ -330,7 +351,87 @@ export class Engine {
     });
   }
 
-  /** The audio thread's counters since the last call: late blocks, the longest gap, chunks stored. */
+  /**
+   * Starts the recording tap. From the next block the audio thread sends the master rows (the master as
+   * heard, clamped to full scale; in Split too, where channels 1 and 2 carry it in mono) straight to the
+   * returned port, in buffers of `frames` frames, left and right interleaved:
+   * `{ type: 'pcm', seq, frame, frames, data, grown }`, data a Float32Array (transferred) whose first frame is
+   * engine frame `frame`; after untap the last one, `{ type: 'end', seq, frame, frames, data, blocks, grown }`,
+   * with what its buffer held (perhaps nothing). Give each buffer back on the port, `{ type: 'back', buffer }`
+   * (transferred): when none has come back in time the audio thread makes a new one and counts it in `grown`;
+   * it never drops a block. Hand the port to a worker that writes the samples, so the page's own thread is not
+   * on their way. A pause of the context leaves no gap: the engine's frames stand still with it.
+   * @param {{ frames?: number, pool?: number }} [options] Frames per buffer (a whole number of 128-frame blocks)
+   *   and buffers made beforehand; left out, this device's row of the settings table (tapFrames, tapPool).
+   * @returns {{ port: MessagePort, started: Promise<{ frame: number }> }} `started`: the engine frame of the first block tapped.
+   */
+  tap(options = {}) {
+    const row = settings();
+    const { frames = row.tapFrames, pool = row.tapPool } = options;
+    if (!(Number.isInteger(frames) && frames > 0 && frames % 128 === 0)) throw new RangeError(`a tap's buffer must hold whole blocks of 128 frames, not ${frames}`);
+    const { port1, port2 } = new MessageChannel();
+    const buffers = Array.from({ length: pool }, () => new ArrayBuffer(frames * 8));
+    const started = this.#tapped(true);
+    this.port.postMessage({ type: 'tap', on: true, port: port2, frames, buffers }, [port2, ...buffers]);
+    return { port: port1, started };
+  }
+
+  /**
+   * Ends the recording tap after the last block the audio thread has rendered.
+   * @returns {Promise<{ frame: number, blocks: number, grown: number }>} the engine frame after the last block tapped, the blocks tapped, and the buffers made anew.
+   */
+  untap() {
+    const ended = this.#tapped(false);
+    this.port.postMessage({ type: 'tap', on: false });
+    return ended;
+  }
+
+  /** The audio thread's word that the tap started (`on`) or ended. @param {boolean} on @returns {Promise<any>} */
+  #tapped(on) {
+    return new Promise((resolve) => {
+      const off = this.on('tapped', (m) => {
+        if (m.on !== on) return;
+        off();
+        resolve(m);
+      });
+    });
+  }
+
+  /**
+   * Makes room for `frames` frames in every layer of looper `block`, on the audio thread one layer a block
+   * (after the block is rendered, so the sound goes on): call it when the looper is added. Resolves with the
+   * frames every layer then has room for (`frames` when all of it was made; a looper's Record is refused
+   * until its layers have room for the take). The room stays when the looper is removed.
+   * @param {number} block
+   * @param {number} frames
+   * @param {number} [timeoutMs]
+   * @returns {Promise<number>}
+   */
+  async room(block, frames, timeoutMs = 20000) {
+    const done = new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        off();
+        reject(new Error(`no room made in looper ${block}`));
+      }, timeoutMs);
+      const off = this.on('room', (m) => {
+        if (m.block !== block) return;
+        clearTimeout(timer);
+        off();
+        resolve(m.frames);
+      });
+    });
+    this.port.postMessage({ type: 'room', block, frames });
+    return done;
+  }
+
+  /**
+   * The audio thread's counters since the last call: late blocks, the longest gap, chunks stored; and the worst block's
+   * frame of the context (maxLateFrame, -1 for none) with the engine's own work over the stretch it fell behind in
+   * (maxLateWorkMs) against that stretch's sound (maxLateSoundMs): little work there says the thread was held up by
+   * something else, not by the engine. The times are the audio thread's clock, named beside them (`clock`):
+   * performance.now, or "Date.now" where the thread has no other (Chromium's and Firefox's), which steps in whole
+   * milliseconds, so maxLateWorkMs is then known only to the millisecond.
+   */
   stats() {
     return this.request({ type: 'stats' }, 'stats');
   }

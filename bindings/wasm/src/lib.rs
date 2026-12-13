@@ -16,6 +16,9 @@ use web_audio_kit::{
     SEG_SAMPLES, kit_sound, quantize, rig, test_material, to_pcm,
 };
 
+/// The most frames a looper's layer may be asked to hold (`eng_reserve_layer`).
+const MAX_LOOP_FRAMES: u64 = MAX_TRACK_SAMPLES as u64 / 2;
+
 struct Global<T>(UnsafeCell<T>);
 
 // SAFETY: one instance is driven by one thread: the audio thread, the page, or one test.
@@ -39,6 +42,12 @@ static CHUNK: Global<[i16; SEG_SAMPLES]> = Global::new([0; SEG_SAMPLES]);
 static READINGS: Global<Vec<f64>> = Global::new(Vec::new());
 static MATERIAL: Global<Vec<i16>> = Global::new(Vec::new());
 static KIT_SOUND: Global<Vec<f32>> = Global::new(Vec::new());
+static PCM: Global<Vec<f32>> = Global::new(Vec::new());
+static WAV: Global<Vec<u8>> = Global::new(Vec::new());
+/// The most stereo frames one call of [`eng_wav16`] takes (a recorder writes pieces of 32 768).
+const MAX_WAV_FRAMES: u64 = 1 << 20;
+/// The largest whole number a JS number holds exactly, 2^53 - 1.
+const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
 
 /// `v` as a whole number in `lo..=hi`, or `None` (also for NaN and infinities).
 fn whole(v: f64, lo: u64, hi: u64) -> Option<u64> {
@@ -63,8 +72,10 @@ fn rate(sample_rate: f64) -> Option<u32> {
 
 /// Starts a fresh engine at `sample_rate` with the given numbers of blocks
 /// (the device limits, in the order of the kinds), the most 16-bit samples a
-/// deck may hold and the most one sound of the pads or the drum machine may
-/// hold. Call once, before anything else: this is where memory is set up.
+/// deck may hold, the most one sound of the pads or the drum machine may
+/// hold and the most 32-bit samples a looper's layer may hold. Call once,
+/// before anything else: this is where memory is set up (a looper's layers
+/// get theirs later, from `eng_reserve_layer`).
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
 pub extern "C" fn eng_init(
@@ -80,8 +91,10 @@ pub extern "C" fn eng_init(
     drums: f64,
     synths: f64,
     fx: f64,
+    loopers: f64,
     track_samples: f64,
     sound_samples: f64,
+    loop_samples: f64,
 ) -> f64 {
     let counts = [
         decks,
@@ -95,6 +108,7 @@ pub extern "C" fn eng_init(
         drums,
         synths,
         fx,
+        loopers,
     ]
     .map(|v| whole(v, 0, MAX_BLOCKS as u64).map(|x| x as usize));
     let samples = |v| whole(v, 0, MAX_TRACK_SAMPLES as u64).map(|x| x as usize);
@@ -112,14 +126,17 @@ pub extern "C" fn eng_init(
             Some(drums),
             Some(synths),
             Some(fx),
+            Some(loopers),
         ],
         Some(track_samples),
         Some(sound_samples),
+        Some(loop_samples),
     ) = (
         rate(sample_rate),
         counts,
         samples(track_samples),
         samples(sound_samples),
+        samples(loop_samples),
     )
     else {
         return 0.0;
@@ -136,8 +153,10 @@ pub extern "C" fn eng_init(
         drums,
         synths,
         fx,
+        loopers,
         track_samples,
         sound_samples,
+        loop_samples,
     };
     match Engine::new(sr, limits) {
         Ok(e) => {
@@ -223,6 +242,14 @@ pub extern "C" fn eng_out_ptr() -> f64 {
     engine().map_or(0.0, |e| address(e.out.as_ptr()))
 }
 
+/// Address of the master of the last rendered block: 128 samples (f32) of its left, then 128 of its
+/// right, clamped as the main output is (the recording tap reads it; in Split it differs from channels
+/// 1 and 2, which then carry the master in mono and the headphones).
+#[unsafe(no_mangle)]
+pub extern "C" fn eng_master_ptr() -> f64 {
+    engine().map_or(0.0, |e| address(e.master.as_ptr()))
+}
+
 /// The engine's clock: frames rendered so far.
 #[unsafe(no_mangle)]
 pub extern "C" fn eng_frame() -> f64 {
@@ -283,6 +310,27 @@ fn track_args(
 #[unsafe(no_mangle)]
 pub extern "C" fn eng_reserve(block: f64, frames: f64, channels: f64) -> f64 {
     track_args(block, frames, channels).map_or(0.0, |(e, b, f, c)| flag(e.reserve(b, f, c)))
+}
+
+/// Makes room for `frames` frames in the next layer of looper `block` that has less: called once
+/// per layer, outside the render (it requests memory). 1 when made, or every layer has that room.
+#[unsafe(no_mangle)]
+pub extern "C" fn eng_reserve_layer(block: f64, frames: f64) -> f64 {
+    let (Some(e), Some(b), Some(f)) = (
+        engine(),
+        whole(block, 0, MAX_BLOCKS as u64),
+        whole(frames, 1, MAX_LOOP_FRAMES),
+    ) else {
+        return 0.0;
+    };
+    flag(e.reserve_layer(b as usize, f as usize))
+}
+
+/// The frames every layer of looper `block` has room for (0 for any other block).
+#[unsafe(no_mangle)]
+pub extern "C" fn eng_loop_room(block: f64) -> f64 {
+    let room = whole(block, 0, MAX_BLOCKS as u64).zip(engine());
+    room.map_or(0.0, |(b, e)| e.loop_room(b as usize) as f64)
 }
 
 /// Starts loading a track of `frames` frames of 1 or 2 channels at
@@ -417,15 +465,72 @@ pub extern "C" fn eng_bench(sample_rate: f64, blocks: f64, rig: f64) -> f64 {
     sum
 }
 
+/// Room for `frames` stereo frames of 32-bit floats, left and right interleaved, for [`eng_wav16`]; their
+/// address (0 when refused). For a page's or a worker's own instance, never the audio thread: it requests memory.
+#[unsafe(no_mangle)]
+pub extern "C" fn eng_pcm_ptr(frames: f64) -> f64 {
+    let Some(n) = whole(frames, 1, MAX_WAV_FRAMES) else {
+        return 0.0;
+    };
+    let p = PCM.get();
+    p.clear();
+    p.resize(2 * n as usize, 0.0);
+    address(p.as_ptr())
+}
+
+/// The first `frames` stereo frames at [`eng_pcm_ptr`] as 16-bit samples, by signal-core's `write_wav`
+/// (each sample `clip(round_half_even((x + d / 32768) · 32767))`, `d` its TPDF dither from `seed`):
+/// the address of the samples, 4 bytes a frame, after the file's 44-byte header (0 when refused). A
+/// recorder writes a long take as pieces, each with a seed of its own, and the header itself. For a
+/// page's or a worker's own instance, never the audio thread: it requests memory.
+#[unsafe(no_mangle)]
+pub extern "C" fn eng_wav16(frames: f64, sample_rate: f64, seed: f64) -> f64 {
+    let p = PCM.get();
+    let (Some(n), Some(sr), Some(seed)) = (
+        whole(frames, 1, (p.len() / 2) as u64),
+        rate(sample_rate),
+        whole(seed, 0, MAX_SAFE_INTEGER),
+    ) else {
+        return 0.0;
+    };
+    let x: Vec<f64> = p[..2 * n as usize].iter().map(|&v| f64::from(v)).collect();
+    match signal_core::write_wav(&x, 2, sr, seed) {
+        Ok(bytes) => {
+            let w = WAV.get();
+            *w = bytes;
+            address(w[44..].as_ptr())
+        }
+        Err(_) => 0.0,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
+    fn the_wav_writer_is_signal_cores() {
+        assert_eq!((eng_pcm_ptr(0.0), eng_pcm_ptr(0.5)), (0.0, 0.0));
+        let at = eng_pcm_ptr(1000.0);
+        assert_ne!(at, 0.0);
+        let x: Vec<f32> = (0..2000).map(|i| ((i as f32) * 0.37).sin() * 0.9).collect();
+        PCM.get().copy_from_slice(&x);
+        assert_eq!(eng_wav16(1001.0, 48_000.0, 5.0), 0.0);
+        assert_eq!(eng_wav16(1000.0, 7_999.0, 5.0), 0.0);
+        let got = eng_wav16(1000.0, 48_000.0, 5.0);
+        assert_ne!(got, 0.0);
+        let wide: Vec<f64> = x.iter().map(|&v| f64::from(v)).collect();
+        let want = signal_core::write_wav(&wide, 2, 48_000, 5).unwrap();
+        assert_eq!(WAV.get().as_slice(), want.as_slice());
+        assert_eq!(got, address(WAV.get()[44..].as_ptr()));
+    }
+
+    #[test]
     fn the_exports_check_their_numbers() {
         let init = |sr, decks, filters, synths, fx| {
             eng_init(
-                sr, decks, 2.0, 8.0, 4.0, 2.0, 2.0, filters, 1.0, 1.0, synths, fx, 1e6, 1e5,
+                sr, decks, 2.0, 8.0, 4.0, 2.0, 2.0, filters, 1.0, 1.0, synths, fx, 1.0, 1e6, 1e5,
+                4e5,
             )
         };
         assert_eq!(init(44_100.5, 4.0, 4.0, 1.0, 2.0), 0.0);
@@ -434,7 +539,7 @@ mod tests {
         assert_eq!(init(48_000.0, 4.0, 4.0, 1.5, 2.0), 0.0);
         assert_eq!(init(48_000.0, 4.0, 4.0, 1.0, 0.5), 0.0);
         assert_eq!(init(48_000.0, 4.0, 4.0, 1.0, 2.0), 1.0);
-        assert_eq!(eng_blocks(), 32.0);
+        assert_eq!(eng_blocks(), 33.0);
         assert_eq!(
             (
                 eng_kind(0.0),
@@ -442,10 +547,30 @@ mod tests {
                 eng_kind(5.0),
                 eng_kind(23.0),
                 eng_kind(30.0),
-                eng_kind(32.0)
+                eng_kind(33.0)
             ),
             (0.0, 1.0, 2.0, 7.0, 11.0, -1.0)
         );
+        // The looper (the last block, loopers coming last): room for its four layers, one at a time;
+        // at most the limit.
+        let looper = eng_blocks() - 1.0;
+        assert_eq!(
+            eng_kind(looper),
+            f64::from(web_audio_kit::Kind::Looper.id())
+        );
+        assert_eq!(
+            (
+                eng_reserve_layer(looper, 2e5 + 1.0),
+                eng_reserve_layer(1.0, 100.0)
+            ),
+            (0.0, 0.0)
+        );
+        assert_eq!(
+            (eng_reserve_layer(looper, 0.5), eng_loop_room(looper)),
+            (0.0, 0.0)
+        );
+        assert!((0..4).all(|_| eng_reserve_layer(looper, 2e5) == 1.0));
+        assert_eq!((eng_loop_room(looper), eng_loop_room(1.0)), (2e5, 0.0));
         assert_eq!(
             (eng_kind(27.0), eng_kind(28.0), eng_kind(29.0)),
             (8.0, 9.0, 10.0)
@@ -456,7 +581,7 @@ mod tests {
         }
         assert_eq!(eng_render(128.0), 1.0);
         assert_eq!(eng_frame(), 128.0);
-        assert_eq!(eng_event(0.0, 32.0, 0.0, 1.0), 0.0);
+        assert_eq!(eng_event(0.0, 33.0, 0.0, 1.0), 0.0);
         assert_eq!(eng_event(0.0, 0.5, 1.0, 1.0), 0.0);
         assert_eq!(eng_event(-1.0, 1.0, 0.0, 1.0), 0.0);
         assert_eq!(eng_event(0.0, 1.0, 0.0, 1.0), 1.0);
@@ -484,7 +609,7 @@ mod tests {
         assert_eq!(eng_quantize(f64::NAN), 0.0);
         assert_eq!(
             eng_readings_len(),
-            1.0 + (web_audio_kit::READING_STRIDE * 32) as f64
+            1.0 + (web_audio_kit::READING_STRIDE * 33) as f64
         );
         // A built-in sound, loaded into the pads (block 27) at the engine's rate only.
         let n = eng_kit(2.0, 48_000.0);

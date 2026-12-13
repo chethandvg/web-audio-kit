@@ -7,7 +7,7 @@
 // Playwright's WebKit for Windows has no AudioContext (M0 Trial B found the
 // same), so a WebKit run here only records that, as a note, not a result.
 // Needs `node tools/build.mjs --answers` first (the engine, the native answers
-// and the test track). Serves the repository on port 8871 and stops it at the end.
+// and the test track). Serves the repository on port 8871 (WAK_TEST_PORT names another) and stops it at the end.
 // Playwright's headless Chromium mutes the sound, and the page sets the output
 // block off (?mute), so nothing is heard.
 // For the speed of our Apple Lossless reader it makes pkg/media/long-alac.m4a,
@@ -19,7 +19,7 @@ import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { serve } from '../../tools/serve.mjs';
 
-const PORT = 8871;
+const PORT = Number(process.env.WAK_TEST_PORT ?? 8871);
 const at = (p) => fileURLToPath(new URL(`../../${p}`, import.meta.url));
 const LONG_ALAC = 'pkg/media/long-alac.m4a';
 if (!existsSync(at(LONG_ALAC))) {
@@ -97,6 +97,9 @@ try {
         await step('offlineCue', 'wak.offline("cue")', 300000);
         await step('routeMix', 'wak.routeMix()');
         await step('offlineFx', 'wak.offline("fx")', 300000);
+        await deskSteps(name, step);
+        await step('tap', 'wak.tap(30)', 120000);
+        await step('offlineLooper', 'wak.offline("looper")', 300000);
         await step('stall', 'wak.stall(40, 3)');
         await step('bench', 'wak.bench(3000)', 300000);
       }
@@ -157,7 +160,11 @@ function judge(name, r) {
   check(`${name}: a two-channel route takes channels 1 and 2 only, also where a destination would mix four into two`, ok(s.routeMix) && s.routeMix.every((x) => Math.abs(x.out[0] - 0.1) < 1e-6 && Math.abs(x.out[1] - 0.2) < 1e-6), s.routeMix);
   // The effects (echo, reverb, flanger) use only + - * /, floor, sqrt and mixing-core's own exp2: the same bits on both sides.
   check(`${name}: fx script (an effects unit engaged, switched between echo, reverb and flanger, the desk's tempo changed) equals the native render bit for bit`, ok(s.offlineFx) && s.offlineFx.differ === 0 && s.offlineFx.answerSamples === s.offlineFx.samples, s.offlineFx && { differ: s.offlineFx.differ, maxAbs: s.offlineFx.maxAbs });
-  check(`${name}: the watch sees 3 injected 40 ms stalls`, ok(s.stall) && s.stall.late >= 3, s.stall && { late: s.stall.late, maxLateMs: s.stall.maxLateMs });
+  // (an injected stall is the engine's own work: the worst late block's stretch holds it, and so the work tells it apart
+  // from a thread the system held up, whose stretch holds little work)
+  check(`${name}: the watch sees 3 injected 40 ms stalls, and names the worst late block's frame and the engine's own work over the stretch it fell behind in (the stall's 40 ms, to the clock's 1 ms)`, ok(s.stall) && s.stall.late >= 3 && s.stall.maxLateFrame > 0 && s.stall.maxLateWorkMs >= 39, s.stall && { late: s.stall.late, maxLateMs: s.stall.maxLateMs, maxLateFrame: s.stall.maxLateFrame, maxLateWorkMs: s.stall.maxLateWorkMs, maxLateSoundMs: s.stall.maxLateSoundMs });
+  // the clock's name comes with the figures: with Date.now (whole milliseconds) the work over the stretch is a whole number
+  check(`${name}: stats() names the audio thread's clock beside its figures; on Date.now the late block's work steps in whole milliseconds`, ok(s.stall) && ['performance.now', 'Date.now'].includes(s.stall.clock) && (s.stall.clock !== 'Date.now' || Number.isInteger(s.stall.maxLateWorkMs)), s.stall && { clock: s.stall.clock, maxLateWorkMs: s.stall.maxLateWorkMs });
   check(`${name}: one full two-deck block with an effects unit running its reverb fits the 2.67 ms budget on the audio thread`, ok(s.bench) && s.bench.worklet.usPerBlock < s.bench.budgetUs, s.bench);
   // Four decks with Keep key, playing, all jumping every 2 s, and jumping with the tempo moved every block:
   // on the audio thread the mean block takes under a quarter of the budget. Its clock may step by 1 ms,
@@ -169,7 +176,46 @@ function judge(name, r) {
   const page4 = ['pageKeep4', 'pageJump4', 'pageRide4'];
   const tail = (k) => s.bench[k].stepUs >= 500 || s.bench[k].p99Us + s.bench[k].stepUs < s.bench.budgetUs;
   check(`${name}: four key-kept decks (playing, jumping, jumping with the tempo moved every block): the mean block under a quarter of the budget on the audio thread; where the page's clock is finer than 0.5 ms, the 99th percentile plus its step under the budget`, ok(s.bench) && rigs4.every((k) => s.bench[k].usPerBlock < s.bench.budgetUs / 4) && page4.every(tail), s.bench && Object.fromEntries([...rigs4, ...page4].map((k) => [k, s.bench[k]])));
+  tapChecks(name, s);
+  looperChecks(name, s);
   check(`${name}: no page errors`, r.errors.length === 0, r.errors.slice(0, 5));
+}
+
+// --- the desk lane (wave 5): the audio thread's running work totals, for a page that watches its load ---------
+/**
+ * Engine.work over 3 s of playing, with stats() asked in the middle: the calls rise by the blocks the context
+ * rendered (its frames / 128, within 25: a reading comes every 6 to 7 blocks, and the two clocks are read at
+ * different moments), the milliseconds rise, and stats() starts neither of them again.
+ */
+async function deskSteps(name, step) {
+  const w = await step('work', 'wak.work(3000)');
+  const ok = w && !w.error;
+  const calls = ok ? w.c.calls - w.a.calls : 0;
+  check(`${name}: the work totals rise by the blocks rendered (frames / 128), the milliseconds with them, and stats() does not start them again`, ok && Math.abs(calls - w.frames / 128) <= 25 && w.c.ms > w.a.ms && w.b.calls >= w.a.calls && w.c.calls > w.b.calls && w.statsCalls > 0, ok ? { calls, blocks: +(w.frames / 128).toFixed(1), ms: +(w.c.ms - w.a.ms).toFixed(2), meanUs: +(w.meanMs * 1000).toFixed(1), statsCalls: w.statsCalls } : w);
+}
+
+// --- the recording tap (webaudio:TAP-EXACT) ------------------------------------------------------
+/** The tap's real-time run (demo.js, wak.tap): every frame between tap and untap arrives once, equal to the native render. */
+function tapChecks(name, s) {
+  const t = s.tap;
+  const ok = t && !t.error;
+  check(`${name}: the recording tap: every frame from tap to untap arrives once, in order, no gap and no double, with the page busy, the audio thread and the writer stalled and the context suspended`, ok && t.tapped === t.end - t.first && t.tapped === 128 * t.blocks && t.gaps === 0 && t.doubles === 0 && t.tapped > 25 * t.sampleRate, t);
+  check(`${name}: the recording tap: every tapped sample equals the native render's master rows bit for bit`, ok && t.differ === 0 && t.compared === 2 * t.tapped && t.past === 0, ok && { compared: t.compared, differ: t.differ, past: t.past });
+  check(`${name}: the recording tap: no buffer made anew while the writer keeps up (page busy, audio thread stalled); new ones while it stalls 2 s, and nothing lost`, ok && t.grownEarly === 0 && t.grown >= 1, ok && { grownEarly: t.grownEarly, grown: t.grown, buffers: t.buffers });
+}
+
+// --- the looper ----------------------------------------------------------------------------------
+/**
+ * The looper's script (recorded from the next bar, an overdub, Play, level, undo, the desk's tempo moved, off
+ * and on, clear, removed) in OfflineAudioContext: bit for bit the native render, nothing refused, no click.
+ * @param {string} name
+ * @param {Record<string, any>} s The steps' results.
+ */
+function looperChecks(name, s) {
+  const o = s.offlineLooper;
+  const ok = o && !o.error;
+  check(`${name}: looper script (a loop recorded on the bar, an overdub, undo, clear, the desk's tempo moved) equals the native render bit for bit, nothing refused`, ok && o.differ === 0 && o.answerSamples === o.samples && o.refused === 0 && o.rejected === 0, o && { differ: o.differ, maxAbs: o.maxAbs, refused: o.refused, rejected: o.rejected });
+  check(`${name}: looper script: no click at any message`, ok && o.clicks.over === 0, o?.clicks);
 }
 
 mkdirSync(at('pkg/results'), { recursive: true });

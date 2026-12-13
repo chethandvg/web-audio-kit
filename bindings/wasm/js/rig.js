@@ -7,7 +7,8 @@
 // - a block is added off, starting from exactly what its readers heard (one
 //   of its inputs, both, or silence), wired in, and fades in;
 // - a block is switched off (it then passes its inputs, or silence for a
-//   source), and one glide later its readers take those instead and it is removed.
+//   source and a looper), and one glide later its readers take those instead
+//   and it is removed.
 // Each batch is sent with frames relative to its arrival, so its own timing
 // holds whatever the delay between page and audio thread (or, given `at`, for
 // an engine frame the page has chosen: commit). The host lands a
@@ -172,7 +173,8 @@ export class Rig {
     if (ia >= 0) batch.push({ frame: 0, block: id, control: 'in_a', value: ia });
     if (ib >= 0) batch.push({ frame: 0, block: id, control: 'in_b', value: ib });
     const { cables, start } = this.#takeOver(id, into, ia, ib);
-    if (start >= 0) batch.push({ frame: 0, block: id, control: 'start', value: start });
+    // a block silent when off (a source, a looper) starts from silence: only one that passes its inputs takes `start`
+    if (start >= 0 && KINDS[kind].offIsDry) batch.push({ frame: 0, block: id, control: 'start', value: start });
     for (const [control, value] of Object.entries(controls)) batch.push({ frame: 0, block: id, control, value });
     this.commit([...batch, ...cables]);
     return id;
@@ -191,15 +193,16 @@ export class Rig {
 
   /**
    * Removes a block without a click: off now, so that it passes its inputs
-   * (silence for a source); one glide later its readers take those instead
-   * and it is removed. A block with two inputs needs readers that can take
-   * both: their other input free, and a kind that sums its inputs.
+   * (silence for a source and a looper, which play only their own sound); one
+   * glide later its readers take those instead and it is removed. A block that
+   * passes two inputs needs readers that can take both: their other input
+   * free, and a kind that sums its inputs.
    * @param {number} id
    */
   remove(id) {
     const block = this.blocks[id];
     if (id === 0 || !block?.present) throw new Error(`block ${id} cannot be removed`);
-    const passes = KINDS[block.kind].source ? [] : this.inputs(id).filter((s) => s >= 0);
+    const passes = KINDS[block.kind].offIsDry ? this.inputs(id).filter((s) => s >= 0) : [];
     const g = this.engine.glideFrames;
     /** @type {import('./host.js').Message[]} */
     const batch = [{ frame: 0, block: id, control: 'on', value: 0 }];

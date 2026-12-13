@@ -8,7 +8,7 @@ npm install @chethandvg/web-audio-kit
 
 | Module | What it does |
 |---|---|
-| `js/host.js` | `compileEngine` (on the page), `Engine.create` (hands the module to the audio thread), `send` and `set` (messages), `load` (a decoded track in paced 16-bit chunks), `reading` (the latest readings), `stats`, `bench` |
+| `js/host.js` | `compileEngine` (on the page), `Engine.create` (hands the module to the audio thread), `send` and `set` (messages), `load` (a decoded track in paced 16-bit chunks), `reading` (the latest readings), `work` (the audio thread's running totals of its time and its blocks, never reset: the load over any span), `tap` and `untap` (the master rows, block by block, to a worker: the recording tap), `MASTER_OUTPUT` (the node's second output, the master in stereo), `stats`, `bench` |
 | `js/rig.js` | `Rig`: the page's copy of the rig; `add`, `insert`, `remove`, `switch`, `set`, `connect`, in the order that makes no click |
 | `js/decode.js` | `decodeFile`: the browser's decoder first, our own readers if it cannot read an AIFF file or an MP4 file of Apple Lossless sound (that one in a module Worker, `js/alac-worker.js`); `readAiff`, `isAiff`; `formatOf`, which names what is inside a file for messages |
 | `js/mp4.js` | a small MP4 reader: `soundTrack` (the first sound track's sample entry), `isMp4`, `isAlac`, `readAlac` (floats), `readAlacIntegers` (the samples as whole numbers) |
@@ -29,7 +29,7 @@ npm install
 node tools/build.mjs --answers   # pkg/web-audio-kit.wasm, the native answers and the test track
 npm test                         # Node tests (the module, the tables, the AIFF and ALAC readers, formatOf, the Rig, the device module)
 npm run typecheck                # tsc on the typed comments
-npm run test:browser             # Playwright in Chromium and Firefox; serves on port 8871
+npm run test:browser             # Playwright in Chromium and Firefox; serves on port 8871 (WAK_TEST_PORT names another)
 ```
 
 Building needs Rust with the `wasm32-unknown-unknown` target. No wasm-bindgen: the audio thread has no TextDecoder, which wasm-bindgen's glue for text needs.

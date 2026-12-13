@@ -269,3 +269,29 @@ test('a block that passes two inputs is removed only into readers that can take 
   assert.deepEqual(rig.inputs(0), [t1, t2]);
   assert.throws(() => { for (;;) rig.add('tone'); }, /no free tone/);
 });
+
+test('a looper is added from silence, never given `start`, and removed into nothing: its readers do not take its inputs, which would sound them twice', () => {
+  const { e, rig, t1: tone } = setup(0.5);
+  rig.connect(0, 'in_a', tone); // the output hears the tone
+  e.send([{ block: 0, control: CONTROLS.tempo.id, value: 300 }]); // a bar is 0.8 s, 38 400 frames
+  /** @type {number} */
+  let looper = -1;
+  const results = play(e, [
+    ["add a looper on the tone, heard on the output's free port", () => {
+      looper = rig.add('looper', { a: tone, into: [[0, 'in_b']], controls: { play: 1, level: 1 } });
+      for (let k = 0; k < 4; k++) assert.equal(e.x.eng_reserve_layer(looper, 48000), 1);
+    }],
+    ['record a bar', () => rig.set(looper, 'record', 1)],
+    ...Array.from({ length: 8 }, (_, i) => /** @type {[string, () => void]} */ ([`the loop plays (${i + 1})`, () => {}])),
+    ['switch the looper off', () => rig.switch(looper, false)],
+    ['switch it on', () => rig.switch(looper, true)],
+    ['remove the looper', () => rig.remove(looper)],
+  ]);
+  noClick(results);
+  assert.equal(e.x.eng_refused(), 0);
+  assert.equal(e.rejected, 0, 'no `start` for a looper');
+  assert.deepEqual(rig.inputs(0), [tone, -1], 'the output does not take the tone a second time');
+  // After the removal the output is the tone once: its peak is the tone's 0.5, not 1.
+  const after = e.render(12800);
+  assert.ok(Math.abs(largestPeak(after) - 0.5) < 1e-3, `peak ${largestPeak(after)}`);
+});

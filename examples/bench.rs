@@ -11,7 +11,7 @@
 //! its flanger at full amount.
 //! With `players` after the number of blocks, the pads, the drum machine and the synth play too on
 //! the two-deck rig, at their heaviest (`rig::add_players`; all sixteen pads struck again every 256
-//! blocks).
+//! blocks), with a looper that records the pads and the drum machine and plays four layers from 11 s on.
 //! Usage: cargo run --release --example bench -- [blocks] [players]. Prints JSON, one object per rig and sample rate.
 
 use std::hint::black_box;

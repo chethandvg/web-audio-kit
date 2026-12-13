@@ -8,6 +8,8 @@
 // - Limits are values in one settings table, SETTINGS: a result from a new
 //   device changes a value there, not code.
 
+import { LOOP_BARS } from './table.js';
+
 /**
  * One row of the settings table.
  * @typedef {object} DeviceSettings
@@ -22,6 +24,7 @@
  * @property {number} drums Drum machines.
  * @property {number} synths Synths.
  * @property {number} fx Effects units (each holds 3 s of stereo sound for its echo).
+ * @property {number} loopers Loopers.
  * @property {number} trackMinutes The longest stereo track a deck holds: the memory per track.
  * @property {number} soundSeconds The longest stereo sound one pad (or row of the drum machine) holds.
  * @property {number} chunkSamples 16-bit samples per loading chunk (at most 32768).
@@ -32,10 +35,16 @@
  * @property {readonly string[]} ownReaders Formats our own reader can take when the browser cannot (decode.js).
  * @property {number} memoryGB The most memory (GB, as `navigator.deviceMemory` reports it) of the
  *   devices the row is for: `small` up to this, `standard` above it and wherever nothing is reported.
+ * @property {number} loopSeconds The longest stereo sound one layer of a looper holds: its room, made when the
+ *   looper is added (four layers of 32-bit floats). The lengths that fit it at a tempo are loopBars.
  * @property {number} cueLateMs An output whose delay (outputDelay's totalMs) is over this is too late to cue
  *   by ear: the hand moves and the sound answers that much later. Bluetooth headphones were about 0.4 s
  *   late on the owner's Android phone (DJ build plan, section 17), while the browser reported 8 ms there,
  *   so an app says the Bluetooth figure in words as well.
+ * @property {number} tapFrames Frames in each buffer of the recording tap (Engine.tap): a whole number of 128-frame
+ *   blocks. 4096 is 32 blocks, 85 ms at 48 kHz: about 12 messages a second from the audio thread.
+ * @property {number} tapPool Buffers of the tap made beforehand: 8 of 4096 frames hold 683 ms at 48 kHz, so a
+ *   writer that falls that far behind makes the audio thread make new ones (counted, never a lost block).
  */
 
 /**
@@ -45,25 +54,37 @@
  * that report 4 GB of memory or less; its values are a guess until such a
  * device is measured. No iPhone has been measured: it gets `standard` until
  * Soundcheck results from one arrive, and then a value here changes. The
- * blocks of each kind must hold every level of the app that fits the row's
- * decks (Patchdeck's tests count them): `standard` the four-deck level, with
- * two gains per channel, one for the master and two that sum the second effects unit's four inputs (11),
- * and its two effects units; `small` the two-deck ones (7 gains: at level 6 two gains sum the master's
- * four inputs, the effects and the three players; one effects unit).
+ * blocks of each kind must hold every desk of the app that the row's decks
+ * and players allow (Patchdeck's tests count them, its levels and the fullest
+ * free desk): `standard` four decks, two effects units and two of each player
+ * (pads, drum machine, synth) and a looper; its 22 gains are what the fullest
+ * free desk needs at most: two per channel (8), one for the master, and with no
+ * crossfader and no effects unit, nine that sum the master's eleven inputs
+ * (four channels, six players and the looper) two by two and four that sum the
+ * looper's six players. With a crossfader it needs 21, and the full rig of
+ * level 7 14 (two per channel, the master's, one per crossfader side, two that
+ * sum the second effects unit's four inputs and one the looper's three).
+ * `small` two decks, one effects unit, one of each player and a looper: 10
+ * gains at most (two per channel, the master's, four that sum its six inputs
+ * with no crossfader and one the looper's three).
+ * Each row holds one looper: `standard` with 32 s a layer (eight bars down to
+ * 60 BPM; 11.7 MiB a layer and 46.9 MiB in all at 48 kHz), `small` 16 s
+ * (eight bars down to 120 BPM, four down to 60; 23.4 MiB in all at 48 kHz, a
+ * guess like the rest of the row).
  * @type {Readonly<Record<'standard' | 'small', Readonly<DeviceSettings>>>}
  */
 export const SETTINGS = Object.freeze({
   standard: Object.freeze({
     decks: 4,
     tones: 2,
-    gains: 11,
+    gains: 22,
     splits: 4,
     crossfaders: 2,
     limiters: 2,
     filters: 4,
-    pads: 1,
-    drums: 1,
-    synths: 1,
+    pads: 2,
+    drums: 2,
+    synths: 2,
     fx: 2,
     trackMinutes: 10,
     soundSeconds: 8,
@@ -75,11 +96,15 @@ export const SETTINGS = Object.freeze({
     ownReaders: Object.freeze(['aiff', 'alac']),
     memoryGB: Infinity,
     cueLateMs: 100,
+    tapFrames: 4096,
+    tapPool: 8,
+    loopers: 1,
+    loopSeconds: 32,
   }),
   small: Object.freeze({
     decks: 2,
     tones: 1,
-    gains: 7,
+    gains: 10,
     splits: 2,
     crossfaders: 1,
     limiters: 1,
@@ -98,6 +123,10 @@ export const SETTINGS = Object.freeze({
     ownReaders: Object.freeze(['aiff', 'alac']),
     memoryGB: 4,
     cueLateMs: 100,
+    tapFrames: 4096,
+    tapPool: 8,
+    loopers: 1,
+    loopSeconds: 16,
   }),
 });
 
@@ -144,9 +173,37 @@ export const samplesOf = (frames, channels) => frames * Math.min(2, channels);
  * @returns {import('./host.js').Limits}
  */
 export function engineLimits(s, sampleRate) {
-  const { decks, tones, gains, splits, crossfaders, limiters, filters, pads, drums, synths, fx } = s;
-  return { decks, tones, gains, splits, crossfaders, limiters, filters, pads, drums, synths, fx, trackSamples: Math.round(s.trackMinutes * 60 * sampleRate * 2), soundSamples: Math.round(s.soundSeconds * sampleRate * 2) };
+  const { decks, tones, gains, splits, crossfaders, limiters, filters, pads, drums, synths, fx, loopers } = s;
+  return { decks, tones, gains, splits, crossfaders, limiters, filters, pads, drums, synths, fx, loopers, trackSamples: Math.round(s.trackMinutes * 60 * sampleRate * 2), soundSamples: Math.round(s.soundSeconds * sampleRate * 2), loopSamples: loopRoom(s, sampleRate) * 2 };
 }
+
+/**
+ * The frames of room each layer of a looper gets on a row of settings at `sampleRate` (Engine.room asks for
+ * them): the take of a loop `loopSeconds` long (loopFrames).
+ * @param {DeviceSettings} s
+ * @param {number} sampleRate
+ */
+export const loopRoom = (s, sampleRate) => Math.round(s.loopSeconds * sampleRate) + 2;
+
+/**
+ * The frames a looper's take of `bars` bars records at `bpm` and `sampleRate`: the engine's rule (the loop's
+ * frames rounded down, plus 2), worked out with the same steps, so that the page knows which lengths fit.
+ * @param {number} bars
+ * @param {number} bpm
+ * @param {number} sampleRate
+ */
+export const loopFrames = (bars, bpm, sampleRate) => Math.floor(bars * 4 * ((60 * sampleRate) / bpm)) + 2;
+
+/**
+ * The lengths (of LOOP_BARS) a looper records at `bpm` and `sampleRate` when each of its layers has room for
+ * `room` frames: those whose take fits. Give it the room the engine made (Engine.room's answer), which is
+ * loopRoom's unless the device ran short of memory.
+ * @param {number} room
+ * @param {number} bpm
+ * @param {number} sampleRate
+ * @returns {number[]}
+ */
+export const loopBars = (room, bpm, sampleRate) => LOOP_BARS.filter((bars) => loopFrames(bars, bpm, sampleRate) <= room);
 
 function storage() {
   try {

@@ -87,11 +87,17 @@ impl Clock {
 
     /// The first frame at or after `now` on which a whole multiple of `grid` beats falls.
     pub(crate) fn snap(&self, now: u64, grid: f64) -> u64 {
+        self.snap_beat(now, grid).0
+    }
+
+    /// The first frame at or after `now` on which a whole multiple of `grid` beats falls, and
+    /// that beat: the one snap rule of the pads and the looper.
+    pub(crate) fn snap_beat(&self, now: u64, grid: f64) -> (u64, f64) {
         let mut k = (self.beat_at(now) / grid).floor() - 1.0;
         loop {
             let f = self.frame_of(k * grid);
             if f >= now as i64 {
-                return f as u64;
+                return (f as u64, k * grid);
             }
             k += 1.0;
         }
@@ -112,6 +118,7 @@ mod tests {
         assert_eq!(c.snap(1, 1.0), 24_000);
         assert_eq!(c.snap(24_000, 1.0), 24_000);
         assert_eq!(c.snap(24_001, 0.25), 30_000);
+        assert_eq!(c.snap_beat(24_001, 4.0), (96_000, 4.0));
         // 128 beats a minute at 44.1 kHz: a beat is 20671.875 frames, so beat 1 sounds from frame 20672.
         let mut d = Clock::new(44_100);
         d.set_tempo(128.0, 0);

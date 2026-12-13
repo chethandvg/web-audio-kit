@@ -4,7 +4,7 @@
 // The engine's WebAssembly module in Node, for the tests: the same file the
 // browser loads (pkg/web-audio-kit.wasm, from `npm run build`).
 import { readFileSync } from 'node:fs';
-import { KINDS } from '../js/table.js';
+import { KINDS, limitArgs } from '../js/table.js';
 
 export const bytes = readFileSync(new URL('../pkg/web-audio-kit.wasm', import.meta.url));
 export const module = new WebAssembly.Module(bytes);
@@ -13,8 +13,7 @@ const KIND_NAMES = Object.keys(KINDS);
 /** A fresh instance with an engine at `sampleRate` and `limits`, driven as the audio thread drives it. */
 export function instance(sampleRate, limits) {
   const x = new WebAssembly.Instance(module, {}).exports;
-  const l = limits;
-  if (!x.eng_init(sampleRate, l.decks, l.tones, l.gains, l.splits, l.crossfaders, l.limiters, l.filters, l.pads, l.drums, l.synths, l.fx, l.trackSamples, l.soundSamples)) throw new Error('eng_init refused');
+  if (!x.eng_init(sampleRate, ...limitArgs(limits))) throw new Error('eng_init refused');
   const engine = {
     x,
     layout: Array.from({ length: x.eng_blocks() }, (_, b) => KIND_NAMES[x.eng_kind(b)]),

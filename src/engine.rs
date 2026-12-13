@@ -7,6 +7,7 @@
 use crate::clock::Clock;
 use crate::deck::{Deck, Room, key_stage};
 use crate::glide::{Glide, glide_frames};
+use crate::looper::Looper;
 use crate::sampler::{Sampler, Steps};
 use crate::signal::sin_turns;
 use crate::synth::Synth;
@@ -33,8 +34,9 @@ pub const MAX_BLOCKS: usize = 64;
 pub const EVENT_CAP: usize = 1024;
 /// Numbers per block in a reading: the low, mid and high level, the play
 /// position, the peak (the largest absolute sample), the level of the whole
-/// output, then the level of its left and of its right channel.
-pub const READING_STRIDE: usize = 8;
+/// output, the level of its left and of its right channel, then its state (a
+/// looper's layers; 0 for other kinds).
+pub const READING_STRIDE: usize = 9;
 /// The largest deck speed in track frames per output frame (the rate times the
 /// track's sample rate over the engine's); faster is held at this.
 pub const MAX_SPEED: f64 = 16.0;
@@ -51,6 +53,9 @@ pub const PAD_SOUNDS: usize = 32;
 const PAD_VOICES: usize = 2 * PAD_SOUNDS;
 /// Rows of the drum machine, each with its own sound.
 pub const DRUM_ROWS: usize = 4;
+/// Seconds of stereo sound one layer of a looper holds in [`Limits::DEFAULT`] (its room is the take of a
+/// loop this long: 2 frames more): 8 bars down to 60 beats a minute.
+pub const LOOP_SECONDS: usize = 32;
 /// A removed limiter that has come to rest (see [`Engine::render`]).
 const AT_REST: usize = usize::MAX;
 
@@ -80,10 +85,15 @@ pub struct Limits {
     pub synths: usize,
     /// Effects units (each holds 3 s of stereo sound for its echo: 2.3 MB at 48 kHz).
     pub fx: usize,
+    /// Loopers.
+    pub loopers: usize,
     /// The most 16-bit samples one deck may hold (frames times channels).
     pub track_samples: usize,
     /// The most 16-bit samples one sound of the pads or the drum machine may hold.
     pub sound_samples: usize,
+    /// The most 32-bit float samples one layer of a looper may hold (frames times 2). Its room is
+    /// made after the engine is set up, when the looper is added ([`Engine::reserve_layer`]).
+    pub loop_samples: usize,
 }
 
 impl Limits {
@@ -102,8 +112,10 @@ impl Limits {
         drums: 1,
         synths: 1,
         fx: 2,
+        loopers: 1,
         track_samples: 10 * 60 * 48_000 * 2,
         sound_samples: PAD_SECONDS * 48_000 * 2,
+        loop_samples: (LOOP_SECONDS * 48_000 + 2) * 2,
     };
 
     /// Blocks of `kind` (always 1 output).
@@ -121,6 +133,7 @@ impl Limits {
             Kind::Drums => self.drums,
             Kind::Synth => self.synths,
             Kind::Fx => self.fx,
+            Kind::Looper => self.loopers,
         }
     }
 
@@ -131,7 +144,7 @@ impl Limits {
 
     /// The id of the first block of `kind`: block 0 is the output, then come
     /// the decks, tones, gains, splits, crossfaders, limiters, filters, pads,
-    /// drum machines, synths and effects units.
+    /// drum machines, synths, effects units and loopers.
     pub fn first(&self, kind: Kind) -> usize {
         Kind::ALL
             .iter()
@@ -153,6 +166,7 @@ impl Limits {
         self.blocks() <= MAX_BLOCKS
             && self.track_samples <= MAX_TRACK_SAMPLES
             && self.sound_samples <= MAX_TRACK_SAMPLES
+            && self.loop_samples <= MAX_TRACK_SAMPLES
     }
 }
 
@@ -188,7 +202,7 @@ impl Message {
 /// Why an engine could not be set up.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum SetupError {
-    /// More than [`MAX_BLOCKS`] blocks, or a track limit over 2^28 samples.
+    /// More than [`MAX_BLOCKS`] blocks, or a track, sound or loop limit over 2^28 samples.
     Limits,
     /// A processor of mixing-core refused its setup (a sample rate below 8 kHz, say).
     Mix(MixError),
@@ -197,7 +211,10 @@ pub enum SetupError {
 impl fmt::Display for SetupError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            SetupError::Limits => write!(f, "at most {MAX_BLOCKS} blocks and 2^28 samples a track"),
+            SetupError::Limits => write!(
+                f,
+                "at most {MAX_BLOCKS} blocks and 2^28 samples a track, a sound or a loop's layer"
+            ),
             SetupError::Mix(e) => e.fmt(f),
         }
     }
@@ -508,6 +525,8 @@ enum Unit {
     /// ends its glides, which is silent: a block is removed only once it is off, so its send rests
     /// at 0. Off or removed it hears silence until it is at rest.
     Fx(Box<FxUnit>),
+    /// The looper (looper.rs): its layers, its turns on a copy of the desk's clock, its take.
+    Looper(Box<Looper>),
 }
 
 const BANDS: [Band; 3] = [Band::Low, Band::Mid, Band::High];
@@ -554,6 +573,7 @@ impl Unit {
             })),
             Kind::Synth => Unit::Synth(Box::new(Synth::new(sample_rate, glide)?)),
             Kind::Fx => Unit::Fx(Box::new(FxUnit::new(sample_rate, CHANNELS)?)),
+            Kind::Looper => Unit::Looper(Box::new(Looper::new(glide))),
         })
     }
 
@@ -568,7 +588,8 @@ impl Unit {
 
     /// The fourth number of the block's reading: a deck's place in its track, the step the
     /// drum machine played last (-1 at rest), the engine frame on which the newest hit of the
-    /// pads or note of the synth began to sound; 0 for the rest (the output's is the clock's).
+    /// pads or note of the synth began to sound, the first frame of a looper's turn or of the take
+    /// that waits (-1 with no loop); 0 for the rest (the output's is the clock's).
     fn place(&self) -> f64 {
         match self {
             Unit::Deck(d) => d.here(),
@@ -576,6 +597,16 @@ impl Unit {
             Unit::Pads(p) => p.s.started as f64,
             Unit::Synth(s) => s.started as f64,
             Unit::Fx(f) => f.sweep(),
+            Unit::Looper(l) => l.place(),
+            _ => 0.0,
+        }
+    }
+
+    /// The ninth number of the block's reading: a looper's layers (the layers it keeps, negative
+    /// while the newest is a take: [`Looper::state`]); 0 for the rest.
+    fn state(&self) -> f64 {
+        match self {
+            Unit::Looper(l) => l.state(),
             _ => 0.0,
         }
     }
@@ -610,6 +641,14 @@ impl Unit {
             (Unit::Pads(p), Control::Level) => glide(&mut p.level),
             (Unit::Drums(d), Control::Level) => glide(&mut d.level),
             (Unit::Synth(s), Control::Level) => glide(&mut s.level),
+            (Unit::Looper(l), Control::Level) => glide(&mut l.level),
+            (Unit::Looper(l), Control::Play) => glide(&mut l.play),
+            // Record, overdub, undo and clear are applied by the engine, which knows the frame and the
+            // clock (`Engine::loop_message`); here (a block's defaults) they do nothing.
+            (
+                Unit::Looper(_),
+                Control::Record | Control::Overdub | Control::Undo | Control::Clear,
+            ) => true,
             // A hit is played by the engine, which knows the frame and the clock (`Engine::hit`).
             (Unit::Pads(_), Control::Hit) => true,
             (Unit::Pads(p), Control::Snap) => {
@@ -714,6 +753,7 @@ impl Unit {
                 f.reset();
                 let _ = f.set_power(true);
             }
+            Unit::Looper(l) => l.reset(),
             u => u.rest(),
         }
     }
@@ -780,6 +820,10 @@ pub struct Engine {
     /// The last rendered block, one row per channel of the output ([`OUTPUTS`]): 1 and 2 the
     /// main output (left and right), 3 and 4 the headphones (left and right).
     pub out: [[f32; BLOCK]; OUTPUTS],
+    /// The master of the last rendered block, left and right, clamped to full scale as the main
+    /// output is: in every route it is what channels 1 and 2 carry while the route rests at 0 (the
+    /// recording tap reads it; in Split channels 1 and 2 carry the master in mono and the headphones).
+    pub master: [[f32; BLOCK]; CHANNELS],
 }
 
 /// An effect that works in place: `w` takes the dry input, then `process` runs on it.
@@ -850,6 +894,7 @@ impl Engine {
                 late: [0.0; BLOCK],
             }),
             out: [[0.0; BLOCK]; OUTPUTS],
+            master: [[0.0; BLOCK]; CHANNELS],
         };
         for id in 0..e.slots.len() {
             e.defaults(id);
@@ -1036,6 +1081,39 @@ impl Engine {
             .is_some_and(|d| d.track.reserve(frames.saturating_mul(channels)))
     }
 
+    fn looper(&mut self, block: usize) -> Option<&mut Looper> {
+        match &mut self.slots.get_mut(block)?.unit {
+            Unit::Looper(l) => Some(l),
+            _ => None,
+        }
+    }
+
+    /// Makes room in looper `block` for `frames` frames in the next of its layers that has less
+    /// (call it once per layer, [`LOOP_LAYERS`](crate::LOOP_LAYERS) times, outside the render: this
+    /// is where the memory is requested; a host calls it when the looper is added). The room stays
+    /// when the looper is removed. False for a block that is no looper, more than the limits'
+    /// `loop_samples`, or when memory runs out.
+    pub fn reserve_layer(&mut self, block: usize, frames: usize) -> bool {
+        let most = self.limits.loop_samples / CHANNELS;
+        frames <= most && self.looper(block).is_some_and(|l| l.reserve(frames))
+    }
+
+    /// The frames every layer of looper `block` has room for (0 for any other block).
+    pub fn loop_room(&self, block: usize) -> usize {
+        match self.slots.get(block).map(|s| &s.unit) {
+            Some(Unit::Looper(l)) => l.room(),
+            _ => 0,
+        }
+    }
+
+    /// Layer `layer` of looper `block` as recorded so far (interleaved stereo), while it holds one.
+    pub fn loop_layer(&self, block: usize, layer: usize) -> Option<&[f32]> {
+        match &self.slots.get(block)?.unit {
+            Unit::Looper(l) => l.layer(layer),
+            _ => None,
+        }
+    }
+
     /// Starts loading a track of `frames` frames of 1 or 2 channels at
     /// `track_rate` Hz into deck `block`, at position 0. The old track is
     /// dropped and its memory kept. Refused while the deck can be heard (pause
@@ -1136,6 +1214,19 @@ impl Engine {
         }
     }
 
+    /// Renders `frames` more frames and appends the master ([`Engine::master`]) to `out`, interleaved stereo.
+    pub fn render_master_into(&mut self, frames: usize, out: &mut Vec<f32>) {
+        let mut left = frames;
+        while left > 0 {
+            let n = left.min(BLOCK);
+            self.render(n);
+            for (&l, &r) in self.master[0][..n].iter().zip(&self.master[1][..n]) {
+                out.extend([l, r]);
+            }
+            left -= n;
+        }
+    }
+
     /// Numbers in one reading: `1 + READING_STRIDE · blocks`.
     pub fn reading_len(&self) -> usize {
         1 + READING_STRIDE * self.slots.len()
@@ -1144,10 +1235,11 @@ impl Engine {
     /// Takes the readings since the last take into `out` (at least
     /// [`Engine::reading_len`] long): the engine frame, then per block the RMS
     /// level of the low, mid and high band of its output, for a deck its play
-    /// position in track frames (0 for other kinds), the largest absolute
-    /// sample of its output (above 1 is over full scale), the RMS level of its
-    /// whole output, and the RMS level of its left and of its right channel
-    /// (a master's two meters). The bands' powers do not add up to the whole
+    /// position in track frames (other kinds: see `Unit::place`), the largest
+    /// absolute sample of its output (above 1 is over full scale), the RMS level
+    /// of its whole output, the RMS level of its left and of its right channel
+    /// (a master's two meters), and its state (a looper's layers, negative while
+    /// the newest is a take; 0 for other kinds). The bands' powers do not add up to the whole
     /// where two bands overlap (each carries half the sound at a crossover), so
     /// the whole is measured on its own.
     pub fn readings(&mut self, out: &mut [f64]) {
@@ -1174,6 +1266,7 @@ impl Engine {
             r[5] = ((left + right) / (2.0 * n)).sqrt();
             r[6] = (left / n).sqrt();
             r[7] = (right / n).sqrt();
+            r[8] = slot.unit.state();
         }
         self.since_reading = 0;
     }
@@ -1190,9 +1283,16 @@ impl Engine {
                 if slot.on.target() != m.value {
                     slot.on.set(m.value);
                     // An effects unit switched off takes its effects out over the same glide, so
-                    // that its memory stops growing and rings out unheard.
-                    if let Unit::Fx(f) = &mut slot.unit {
-                        let _ = f.set_power(m.value == 1.0);
+                    // that its memory stops growing and rings out unheard; a looper switched off
+                    // cancels its take.
+                    match &mut slot.unit {
+                        Unit::Fx(f) => {
+                            let _ = f.set_power(m.value == 1.0);
+                        }
+                        Unit::Looper(l) if m.value == 0.0 => {
+                            l.cancel();
+                        }
+                        _ => {}
                     }
                     // A block still starting from some of its inputs takes them all back now.
                     for f in slot.feed.iter_mut().filter(|f| !f.rests_at(1.0)) {
@@ -1219,6 +1319,9 @@ impl Engine {
                 true
             }
             Control::Hit => self.hit(id, m.value),
+            Control::Record | Control::Overdub | Control::Undo | Control::Clear => {
+                self.loop_message(id, m.control, m.value)
+            }
             Control::Cue => {
                 let snap = self.slots[id].added_at == self.frame;
                 let cue = &mut self.slots[id].cue;
@@ -1255,6 +1358,27 @@ impl Engine {
             p.s.start(v as usize, wait, 1.0);
         }
         true
+    }
+
+    /// Looper `id`: record, overdub, undo or clear at this frame (0 does nothing). Record and overdub
+    /// are refused while it is switched off.
+    fn loop_message(&mut self, id: usize, control: Control, v: f64) -> bool {
+        let (frame, clock) = (self.frame, self.clock);
+        let slot = &mut self.slots[id];
+        let on = slot.on.target() != 0.0;
+        let Unit::Looper(l) = &mut slot.unit else {
+            return false;
+        };
+        v == 0.0
+            || match control {
+                Control::Record => on && l.record(v, frame, &clock),
+                Control::Overdub => on && l.overdub(frame),
+                Control::Undo => l.undo(),
+                _ => {
+                    l.clear();
+                    true
+                }
+            }
     }
 
     /// Every control of the block's own back to its default, at once.
@@ -1480,8 +1604,15 @@ impl Engine {
     /// headphones on channels 3 and 4: the cue mix, delayed as the master is by the limiter
     /// nearest the output, blended with the master, at their level, through their own limiter.
     /// While the route rests at 0, channels 1 and 2 are the master exactly as without headphones.
+    /// The master itself, clamped the same way, goes to [`Engine::master`] in every route.
     fn output(&mut self, at: usize, m: usize) {
-        let Self { slots, s, out, .. } = self;
+        let Self {
+            slots,
+            s,
+            out,
+            master: rows,
+            ..
+        } = self;
         let slot = &mut slots[0];
         let Unit::Output(p) = &mut slot.unit else {
             return;
@@ -1507,11 +1638,14 @@ impl Engine {
         let _ = p.limiter.process(phones);
         let [l, r, pl, pr] = out;
         let to = |v: f64| v.clamp(-1.0, 1.0) as f32;
+        let [ml, mr] = rows;
+        for (i, f) in master.chunks_exact(CHANNELS).enumerate() {
+            ml[at + i] = to(f[0]);
+            mr[at + i] = to(f[1]);
+        }
         if p.route.rests_at(0.0) {
-            for (i, f) in master.chunks_exact(CHANNELS).enumerate() {
-                l[at + i] = to(f[0]);
-                r[at + i] = to(f[1]);
-            }
+            l[at..at + m / CHANNELS].copy_from_slice(&ml[at..at + m / CHANNELS]);
+            r[at..at + m / CHANNELS].copy_from_slice(&mr[at..at + m / CHANNELS]);
         } else {
             for (i, (f, h)) in master
                 .chunks_exact(CHANNELS)
@@ -1592,6 +1726,7 @@ impl Engine {
             Unit::Synth(syn) => {
                 let _ = syn.render(w, frame);
             }
+            Unit::Looper(l) => l.render(dry, w, frame, clock),
             Unit::Fx(f) => {
                 // The desk's one tempo; under the effects' slowest they keep time at it.
                 let _ = f.set_bpm(clock.tempo().max(mixing_core::FX_MIN_BPM));

@@ -19,7 +19,7 @@ step cargo run -q --example describe
 (cd bindings/wasm && step node tools/build.mjs --answers)
 (cd bindings/wasm && step npx tsc -p jsconfig.json)
 (cd bindings/wasm && step npm test)
-for f in bindings/wasm/js/*.js bindings/wasm/demo/demo.js bindings/wasm/tools/*.mjs bindings/wasm/tests/*.mjs bindings/wasm/tests/browser/run.mjs bindings/wasm/tests/fixtures/*.mjs; do step node --check "$f"; done
+for f in bindings/wasm/js/*.js bindings/wasm/demo/demo.js bindings/wasm/tools/*.mjs bindings/wasm/tests/*.mjs bindings/wasm/tests/browser/run.mjs bindings/wasm/tests/browser/tap-worker.js bindings/wasm/tests/fixtures/*.mjs; do step node --check "$f"; done
 step "$VENV/python" bindings/wasm/tools/check_schemas.py
 step "$VENV/ek" validate claims.yaml
 step "$VENV/ek" readme-table claims.yaml README.md --check

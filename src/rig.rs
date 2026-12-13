@@ -6,8 +6,8 @@
 //! tests, so they are written once.
 
 use crate::{
-    Control, DRUM_ROWS, Engine, KIT, Kind, Limits, Message, NOTES, TrackInput, kit_sound,
-    test_material, to_pcm,
+    Control, DRUM_ROWS, Engine, KIT, Kind, LOOP_LAYERS, LOOP_SECONDS, Limits, Message, NOTES,
+    TrackInput, kit_sound, test_material, to_pcm,
 };
 
 /// The block ids of the two-deck rig.
@@ -298,8 +298,9 @@ pub fn bench_block(e: &mut Engine, jumps: bool, ride: bool) {
 /// heaviest: every built-in sound loaded, sixteen pads struck at once ([`strike_pads`] strikes them
 /// again: the longest rings 1.5 s), all four rows of the drum
 /// machine on every step, and the synth playing eight saw notes through a closed filter with Edge.
-/// They feed two free gains that nothing reads, so the rig's sound is unchanged. Loading the sounds
-/// requests memory: call it before timing.
+/// The looper records the pads and the drum machine for a bar and overdubs three times (sent 3, 7 and
+/// 11 s in: at 120 BPM it plays all four layers from 14 s on). Nothing reads them, so the rig's sound
+/// is unchanged. Loading the sounds and the looper's room requests memory: call it before timing.
 pub fn add_players(e: &mut Engine) -> Result<(), String> {
     let limits = Limits::DEFAULT;
     let rate = e.sample_rate();
@@ -325,10 +326,21 @@ pub fn add_players(e: &mut Engine) -> Result<(), String> {
         control,
         value,
     };
+    let looper = limits.first(Kind::Looper);
+    let room = LOOP_SECONDS * rate as usize + 2;
+    if !(0..LOOP_LAYERS).all(|_| e.reserve_layer(looper, room)) {
+        return Err("no room in the looper".into());
+    }
+    let s = u64::from(rate);
     let mut msgs = vec![
         m(pads, Control::Present, 1.0),
         m(drums, Control::Present, 1.0),
         m(synth, Control::Present, 1.0),
+        m(looper, Control::Present, 1.0),
+        m(looper, Control::InA, pads as f64),
+        m(looper, Control::InB, drums as f64),
+        m(looper, Control::Play, 1.0),
+        m(looper, Control::Record, 1.0),
         m(synth, Control::Filter, -0.4),
         m(synth, Control::Edge, 0.8),
         m(drums, Control::Swing, 0.3),
@@ -343,6 +355,12 @@ pub fn add_players(e: &mut Engine) -> Result<(), String> {
         .map(|c| m(drums, c, 65_535.0)),
     );
     msgs.extend((0..NOTES).map(|k| m(synth, Control::NoteOn, 110.0 * (1.0 + k as f64 / 8.0))));
+    msgs.extend([3, 7, 11].map(|t| Message {
+        frame: at + t * s,
+        block: looper,
+        control: Control::Overdub,
+        value: 1.0,
+    }));
     for msg in msgs {
         if !e.send(msg) {
             return Err(format!("refused: {msg:?}"));

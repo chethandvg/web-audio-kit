@@ -4,7 +4,8 @@
 //! Property tests with seeded random numbers: webaudio:ROBUST (random
 //! messages never break the engine, and the sound does not depend on the block
 //! size), webaudio:DECK-POSITION and webaudio:DECK-SOUND (the deck keeps
-//! mixing-core's exact place and plays what mixing-core's `play` plays).
+//! mixing-core's exact place and plays what mixing-core's `play` plays), webaudio:MASTER-ROWS
+//! (the master rows the recording tap reads).
 
 use signal_core::SplitMix64;
 use web_audio_kit::{
@@ -26,8 +27,11 @@ fn small() -> Limits {
         drums: 1,
         synths: 1,
         fx: 1,
+        // The looper's random messages are in tests/looper.rs, so these runs stay as they were.
+        loopers: 0,
         track_samples: 1 << 20,
         sound_samples: 1 << 17,
+        loop_samples: 0,
     }
 }
 
@@ -267,4 +271,84 @@ fn the_deck_plays_what_mixing_core_plays() {
         }
     }
     println!("largest difference from mixing_core::play: {worst:e}");
+}
+
+/// The output's master rows and its main channels, frame by frame, each interleaved stereo.
+fn render_master(
+    e: &mut Engine,
+    frames: usize,
+    mut sizes: impl FnMut() -> usize,
+) -> (Vec<f32>, Vec<f32>) {
+    let (mut master, mut main) = (
+        Vec::with_capacity(2 * frames),
+        Vec::with_capacity(2 * frames),
+    );
+    while master.len() < 2 * frames {
+        let n = sizes().min(frames - master.len() / 2);
+        e.render(n);
+        for i in 0..n {
+            master.extend([e.master[0][i], e.master[1][i]]);
+            main.extend([e.out[0][i], e.out[1][i]]);
+        }
+    }
+    (master, main)
+}
+
+/// webaudio:MASTER-ROWS: the master rows are the main output while the route rests at 0, and in
+/// every route they are the main output of the same script with the route left at 0, bit for bit
+/// (64 seeded scripts of random messages on a playing deck, the route to Split and back, random block sizes).
+#[test]
+fn the_master_rows_are_the_main_output_with_the_route_at_rest() {
+    let limits = small();
+    let mut rng = SplitMix64::new(77);
+    let frames = 2400;
+    let deck = limits.first(Kind::Deck);
+    let (mut sounding, mut split, mut rested) = (0, 0, 0);
+    for run in 0..64 {
+        let m = |frame, block, control, value| Message {
+            frame,
+            block,
+            control,
+            value,
+        };
+        let mut msgs = vec![
+            m(0, deck, Control::Present, 1.0),
+            m(0, deck, Control::Play, 1.0),
+            m(0, 0, Control::InA, deck as f64),
+        ];
+        msgs.extend((0..60).map(|_| random_message(&mut rng, &limits, frames as u64)));
+        let at = rng.next_u64() % (frames as u64 / 2);
+        msgs.push(m(at, 0, Control::Route, 1.0));
+        msgs.push(m(at + 600, 0, Control::Route, 0.0));
+        let flat: Vec<Message> = msgs
+            .iter()
+            .filter(|x| x.control != Control::Route)
+            .copied()
+            .collect();
+        let mut a = engine_with_tracks(limits, &msgs);
+        let mut b = engine_with_tracks(limits, &flat);
+        let (master, main) = render_master(&mut a, frames, || (rng.next_u64() % 128 + 1) as usize);
+        let (master_flat, main_flat) = render_master(&mut b, frames, || 128);
+        let bits = |x: &[f32]| x.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        assert_eq!(
+            bits(&master),
+            bits(&main_flat),
+            "run {run}: the master against the main output with the route at 0"
+        );
+        assert_eq!(
+            bits(&master_flat),
+            bits(&main_flat),
+            "run {run}: with the route at 0, the master is the main output"
+        );
+        sounding += usize::from(master.iter().any(|v| v.abs() > 1e-3));
+        split += usize::from(bits(&master) != bits(&main));
+        rested += usize::from(master[2 * (frames - 1)..] == main[2 * (frames - 1)..]);
+    }
+    println!(
+        "64 scripts: {sounding} with sound, {split} whose main output differs from the master in Split, {rested} back at rest by the end"
+    );
+    assert!(
+        sounding > 32 && split > 16,
+        "the property was not exercised"
+    );
 }

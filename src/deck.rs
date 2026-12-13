@@ -40,7 +40,7 @@
 //!   and the stage starts again from there.
 
 use crate::engine::{BLOCK, BUF, CHANNELS, MAX_SPEED};
-use crate::glide::Glide;
+use crate::glide::{Glide, mix_toward};
 use crate::signal::{floor_i, sin_turns};
 use crate::table::{Control, MAX_SEEK};
 use crate::track::Track;
@@ -252,21 +252,6 @@ fn read(way: &Way, head: &mut Playhead, out: &mut [f64], window: &mut [i16], mon
     };
     if !ok {
         out.fill(0.0);
-    }
-}
-
-/// Moves interleaved stereo `out` toward `other` frame by frame by the glide's
-/// share (0 keeps `out`, 1 gives `other`): the one crossfade of a deck, for a
-/// wrap's ghost and for the stage.
-fn mix_toward(out: &mut [f64], other: &[f64], glide: &mut Glide) {
-    for (o, x) in out
-        .chunks_exact_mut(CHANNELS)
-        .zip(other.chunks_exact(CHANNELS))
-    {
-        let w = glide.next_value();
-        for c in 0..CHANNELS {
-            o[c] += w * (x[c] - o[c]);
-        }
     }
 }
 

@@ -5,7 +5,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
 import { test } from 'node:test';
-import { BLOCK, CHUNK_SAMPLES, CONTROLS, DEFAULT_LIMITS, GLIDE_SECONDS, KINDS, READING_STRIDE } from '../js/table.js';
+import { BLOCK, CHUNK_SAMPLES, CONTROLS, DEFAULT_LIMITS, GLIDE_SECONDS, KINDS, LIMIT_KEYS, READING_STRIDE, limitArgs } from '../js/table.js';
 import { Engine, pcm16, quantize, toEvent } from '../js/host.js';
 import { bytes, instance, module } from './wasm.mjs';
 
@@ -24,7 +24,7 @@ test('the table agrees with the engine', () => {
   assert.equal(x.eng_readings_len(), 1 + READING_STRIDE * x.eng_blocks());
   // The layout: the output, then each kind as many times as the limits say.
   const want = ['output'];
-  for (const [kind, key] of [['deck', 'decks'], ['tone', 'tones'], ['gain', 'gains'], ['split', 'splits'], ['crossfader', 'crossfaders'], ['limiter', 'limiters'], ['filter', 'filters'], ['pads', 'pads'], ['drums', 'drums'], ['synth', 'synths'], ['fx', 'fx']]) {
+  for (const [kind, key] of [['deck', 'decks'], ['tone', 'tones'], ['gain', 'gains'], ['split', 'splits'], ['crossfader', 'crossfaders'], ['limiter', 'limiters'], ['filter', 'filters'], ['pads', 'pads'], ['drums', 'drums'], ['synth', 'synths'], ['fx', 'fx'], ['looper', 'loopers']]) {
     for (let i = 0; i < DEFAULT_LIMITS[key]; i++) want.push(kind);
   }
   assert.deepEqual(e.layout, want);
@@ -43,9 +43,29 @@ test('the table agrees with the engine', () => {
   assert.throws(() => toEvent({ block: 3, control: 'speed', value: 1 }), /unknown control/);
 });
 
+test("limitArgs gives eng_init every limit in its place, so that no caller lists them by hand", () => {
+  // A different count for each kind: the layout shows where each one went.
+  const limits = Object.fromEntries(LIMIT_KEYS.map((key, i) => [key, i < 12 ? (i % 3) + 1 : DEFAULT_LIMITS[key]]));
+  const e = instance(48000, limits);
+  const counts = Object.keys(KINDS).slice(1).map((kind) => e.layout.filter((k) => k === kind).length);
+  assert.deepEqual(counts, LIMIT_KEYS.slice(0, 12).map((key) => limits[key]));
+  assert.deepEqual(limitArgs({ decks: 1, trackSamples: 7 }), [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 7, 0, 0]);
+  // A looper's reading ends with its state: 0 layers with no loop, -1 while its first take waits for the bar.
+  const x = e.x;
+  const looper = e.layout.indexOf('looper');
+  for (let k = 0; k < 4; k++) assert.equal(x.eng_reserve_layer(looper, 100000), 1);
+  const state = () => new Float64Array(x.memory.buffer, x.eng_readings(), x.eng_readings_len())[1 + READING_STRIDE * looper + 8];
+  x.eng_event(0, looper, CONTROLS.present.id, 1);
+  x.eng_render(128);
+  const before = state();
+  x.eng_event(x.eng_frame(), looper, CONTROLS.record.id, 1);
+  x.eng_render(128);
+  assert.deepEqual([before, state()], [0, -1]);
+});
+
 test("each message script's description names its blocks where the default limits lay them out", () => {
   const { layout } = instance(48000, DEFAULT_LIMITS);
-  const KIND = { output: 'output', decks: 'deck', tones: 'tone', gains: 'gain', splits: 'split', crossfaders: 'crossfader', limiters: 'limiter', filters: 'filter', pads: 'pads', 'drum machine': 'drums', synth: 'synth', 'effects units': 'fx' };
+  const KIND = { output: 'output', decks: 'deck', tones: 'tone', gains: 'gain', splits: 'split', crossfaders: 'crossfader', limiters: 'limiter', filters: 'filter', pads: 'pads', 'drum machine': 'drums', synth: 'synth', 'effects units': 'fx', looper: 'looper' };
   const dir = new URL('../../../tests/scripts/', import.meta.url);
   for (const name of readdirSync(dir).filter((f) => f.endsWith('.json'))) {
     const { description, messages } = JSON.parse(readFileSync(new URL(name, dir), 'utf8'));

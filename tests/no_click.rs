@@ -16,9 +16,11 @@ use web_audio_kit::{Control, Engine, Kind, Limits, Message, glide_frames};
 
 #[test]
 fn adding_removing_and_switching_off_make_no_click() {
-    // The no-click script, and the effects script (an effects unit added, engaged, switched
-    // between its effects, its time and the desk's tempo changed, switched off and removed).
-    for name in ["no-click.json", "fx.json"] {
+    // The no-click script, the effects script (an effects unit added, engaged, switched
+    // between its effects, its time and the desk's tempo changed, switched off and removed),
+    // and the looper's (added, recording, overdubbing, its Play and level moved, undo, switched
+    // off and on, clear, removed).
+    for name in ["no-click.json", "fx.json", "looper.json"] {
         let s = script(name);
         let (out, e) = s.render(|| 128).unwrap();
         assert_eq!(e.refused(), 0);

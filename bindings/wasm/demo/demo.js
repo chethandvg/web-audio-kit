@@ -375,7 +375,8 @@ wak.offline = async (name) => {
   }
   const ch = script.channels ?? 2;
   const off = new OfflineAudioContext(ch, script.frames, script.sampleRate);
-  const e = await Engine.create(off, wasm, { limits: { ...DEFAULT_LIMITS, ...(script.limits ?? {}) }, preload, messages: script.messages, channels: ch });
+  const rooms = (script.rooms ?? []).map((/** @type {any} */ r) => [r.block, r.frames]);
+  const e = await Engine.create(off, wasm, { limits: { ...DEFAULT_LIMITS, ...(script.limits ?? {}) }, preload, rooms, messages: script.messages, channels: ch });
   off.destination.channelInterpretation = 'discrete';
   e.node.connect(off.destination);
   const t = performance.now();
@@ -465,11 +466,18 @@ wak.players = async () => {
   const per = (60 * rate) / 120;
   const beat = clockR.position + (started - clockR.frame) / per; // the desk's place on that frame
   const onBeat = Math.ceil(clockR.frame + (Math.round(beat) - clockR.position) * per - 1e-6) === started;
+  // The drum machine's level is the loudest reading over the bar, never one moment: the kick (sound 0, 0.4 s, on each
+  // beat) and the hat (sound 2, 0.08 s, every sixteenth) both rest from 455 to 500 ms of every beat at 120 BPM, so a
+  // single reading fell in that silence about one time in twelve.
   const steps = new Set();
-  const off = engine.on('r', () => steps.add(/** @type {any} */ (engine.reading(drums)).position));
+  let drumLevel = 0;
+  const off = engine.on('r', () => {
+    const r = /** @type {any} */ (engine.reading(drums));
+    steps.add(r.position);
+    drumLevel = Math.max(drumLevel, r.rms);
+  });
   await sleep(2100);
   off();
-  const drumLevel = /** @type {any} */ (engine.reading(drums)).rms;
   // Notes: the time from the page's message to the note's first sample, and to the speaker.
   const delays = [];
   for (const hz of [220, 330, 440, 550, 660]) {
@@ -500,6 +508,26 @@ wak.stall = async (/** @type {number} */ ms, /** @type {number} */ count) => {
   engine.port.postMessage({ type: 'stall', ms, count, everySeconds: 0.5 });
   await sleep(500 * count + 800);
   return engine.stats();
+};
+
+/**
+ * The audio thread's running work totals (Engine.work) over `ms` of plain playing, with stats() asked in the
+ * middle: the calls they count against the frames the context rendered meanwhile, and the totals before and
+ * after stats(), which must not start them again.
+ * @param {number} ms
+ */
+wak.work = async (ms) => {
+  const at = (/** @type {number} */ n) => new Promise((r) => { const off = engine.on('r', () => --n <= 0 && (off(), r(undefined))); });
+  await at(1);
+  const a = { ...engine.work, frame: ctx.currentTime * ctx.sampleRate };
+  await sleep(ms / 2);
+  const mid = await engine.stats();
+  await at(1);
+  const b = { ...engine.work };
+  await sleep(ms / 2);
+  await at(1);
+  const c = { ...engine.work, frame: ctx.currentTime * ctx.sampleRate };
+  return { a, b, c, frames: c.frame - a.frame, statsCalls: mid.calls, meanMs: (c.ms - a.ms) / Math.max(1, c.calls - a.calls) };
 };
 
 /** Counters of the audio thread over `ms` of plain playing. @param {number} ms */
@@ -567,3 +595,65 @@ wak.info = () => ({
   kinds: Object.keys(KINDS),
   blocks: engine.layout.length,
 });
+
+// --- the recording tap (webaudio:TAP-EXACT) ------------------------------------------------------
+/**
+ * The recording tap in real time: record.json's rig in an AudioContext at the script's rate, its master
+ * rows tapped into a test worker (tests/browser/tap-worker.js) that compares every frame with the native
+ * render's master rows and counts gaps and doubles. Meanwhile the page is busy for 300 ms of every second,
+ * the audio thread is stalled three times for 30 ms, the worker is stalled once for 2 s (the audio thread
+ * must make new buffers, `grown`, and lose nothing) and the context is suspended for 1 s. `grownEarly` is
+ * what was made anew before the worker's stall (with the page busy and the audio thread stalled).
+ * @param {number} [seconds] How long the tap runs, by the page's clock.
+ */
+wak.tap = async (seconds = 30) => {
+  const script = await (await fetch('../../../tests/scripts/record.json')).json();
+  const page = /** @type {any} */ (new WebAssembly.Instance(wasm.module, {}).exports);
+  const preload = script.tracks.map((/** @type {any} */ t) => {
+    const frames = Math.floor(t.sampleRate * t.seconds);
+    const ptr = page.eng_material(t.sampleRate, frames);
+    return { block: t.block, channels: 2, sampleRate: t.sampleRate, data: new Int16Array(page.memory.buffer, ptr, frames * 2).slice() };
+  });
+  const c = new AudioContext({ sampleRate: script.sampleRate, latencyHint: 'interactive' });
+  await c.resume();
+  const e = await Engine.create(c, wasm, { limits: { ...DEFAULT_LIMITS, ...(script.limits ?? {}) }, preload, messages: script.messages, channels: 2 });
+  e.node.connect(c.destination);
+  await e.ready;
+  const worker = new Worker(new URL('../tests/browser/tap-worker.js', import.meta.url), { type: 'module' });
+  /** @param {string} type @returns {Promise<any>} */
+  const from = (type) => new Promise((resolve) => worker.addEventListener('message', function got({ data }) {
+    if (data.type !== type) return;
+    worker.removeEventListener('message', got);
+    resolve(data);
+  }));
+  const ready = from('ready');
+  await sleep(300);
+  const { port, started } = e.tap();
+  worker.postMessage({ type: 'start', port, answer: new URL('../pkg/answers/record.master.f32', location.href).href }, [port]);
+  const { answerFrames } = await ready;
+  const first = await started;
+  const t0 = performance.now();
+  const busy = setInterval(() => {
+    const until = performance.now() + 300;
+    while (performance.now() < until);
+  }, 1000);
+  e.port.postMessage({ type: 'stall', ms: 30, count: 3, everySeconds: 2 });
+  await sleep(9000);
+  const early = from('status');
+  worker.postMessage({ type: 'status' });
+  const grownEarly = (await early).grown;
+  worker.postMessage({ type: 'stall', ms: 2000 });
+  await sleep(6000);
+  await c.suspend();
+  await sleep(1000);
+  await c.resume();
+  await sleep(Math.max(0, seconds * 1000 - (performance.now() - t0)));
+  clearInterval(busy);
+  const ended = from('end');
+  const end = await e.untap();
+  const s = await ended;
+  worker.terminate();
+  const stats = await e.stats();
+  await c.close();
+  return { first: first.frame, end: end.frame, blocks: end.blocks, grown: end.grown, grownEarly, answerFrames, tapped: s.frames, buffers: s.buffers, gaps: s.gaps, doubles: s.doubles, compared: s.compared, differ: s.differ, past: s.past, workerBlocks: s.blocks, sampleRate: c.sampleRate, error: e.error, late: stats.late };
+};

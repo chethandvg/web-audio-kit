@@ -8,8 +8,8 @@
 //! always agree.
 
 use crate::{
-    BLOCK, Control, DRUM_ROWS, KIT, Kind, Limits, MAX_BLOCK_ID, NOTES, OUTPUTS, PAD_SOUNDS,
-    READING_STRIDE, SEG_SAMPLES, WAVES,
+    BLOCK, Control, DRUM_ROWS, KIT, Kind, LOOP_BARS, LOOP_LAYERS, Limits, MAX_BLOCK_ID, NOTES,
+    OUTPUTS, PAD_SOUNDS, READING_STRIDE, SEG_SAMPLES, WAVES,
 };
 
 /// Where the generated files live, relative to the repository root.
@@ -31,7 +31,7 @@ fn quoted(names: impl Iterator<Item = &'static str>) -> String {
         .join(", ")
 }
 
-const LIMIT_KEYS: [(&str, &str); 13] = [
+const LIMIT_KEYS: [(&str, &str); 15] = [
     ("decks", "decks"),
     ("tones", "tones"),
     ("gains", "gains"),
@@ -43,14 +43,19 @@ const LIMIT_KEYS: [(&str, &str); 13] = [
     ("drums", "drum machines"),
     ("synths", "synths"),
     ("fx", "effects units"),
+    ("loopers", "loopers"),
     ("trackSamples", "the most 16-bit samples one deck may hold"),
     (
         "soundSamples",
         "the most 16-bit samples one sound of the pads or the drum machine may hold",
     ),
+    (
+        "loopSamples",
+        "the most 32-bit samples one layer of a looper may hold (its room is reserved when it is added)",
+    ),
 ];
 
-fn limit_values(l: &Limits) -> [usize; 13] {
+fn limit_values(l: &Limits) -> [usize; 15] {
     [
         l.decks,
         l.tones,
@@ -63,8 +68,10 @@ fn limit_values(l: &Limits) -> [usize; 13] {
         l.drums,
         l.synths,
         l.fx,
+        l.loopers,
         l.track_samples,
         l.sound_samples,
+        l.loop_samples,
     ]
 }
 
@@ -106,6 +113,7 @@ pub fn js_table() -> String {
         .zip(limit_values(&Limits::DEFAULT))
         .map(|((k, _), v)| format!("{k}: {v}"))
         .collect();
+    let limit_keys = quoted(LIMIT_KEYS.iter().map(|(k, _)| *k));
     let numbers = |v: &[f64]| v.iter().map(f64::to_string).collect::<Vec<_>>().join(", ");
     let fx = format!(
         "times: Object.freeze([{}]), echoFeedback: {}, flangerFeedback: {}, flangerSeconds: Object.freeze([{}]), reverbTailPerBeat: {}, flangerSweepPerBeat: {}",
@@ -160,7 +168,7 @@ export const BLOCK = {BLOCK};
 export const MAX_BLOCKS = {};
 /** 16-bit samples in one loading chunk: one 64 KB piece of track memory. */
 export const CHUNK_SAMPLES = {SEG_SAMPLES};
-/** Numbers per block in a reading: the low, mid and high level, the play position (decks; for an effects unit where the flanger's comb is, 0 to 1), the peak (the largest absolute sample), the RMS level of the whole output, then the RMS level of its left and of its right channel. */
+/** Numbers per block in a reading: the low, mid and high level, the play position (decks; for an effects unit where the flanger's comb is, 0 to 1; for a looper the first frame of the turn it is in, or of the take that waits for its bar or turn, -1 with no loop), the peak (the largest absolute sample), the RMS level of the whole output, the RMS level of its left and of its right channel, then its state (a looper's layers: how many it keeps, a take waiting or recording among them, negative while the newest is that take, a layer gliding out not counted; 0 for other kinds). */
 export const READING_STRIDE = {READING_STRIDE};
 /** Channels of the engine's output: 1 and 2 the main output (the master in stereo, or in Split the master in mono and the headphones in mono), 3 and 4 the headphones in stereo. */
 export const OUTPUTS = {OUTPUTS};
@@ -168,6 +176,10 @@ export const OUTPUTS = {OUTPUTS};
 export const GLIDE_SECONDS = {};
 /** The engine's limits for a script that gives none (scripts and tests). A page takes its limits from the device settings table (device.js), never from here. @type {{Readonly<Record<string, number>>}} */
 export const DEFAULT_LIMITS = Object.freeze({{ {} }});
+/** The limits' names in the order `eng_init` takes them after the sample rate: the blocks of each kind, in the kinds' order after the output, then the samples a deck, a sound and a looper's layer may hold. */
+export const LIMIT_KEYS = Object.freeze([{limit_keys}]);
+/** The limits as `eng_init` takes them after the sample rate, a limit left out being 0: `x.eng_init(sampleRate, ...limitArgs(limits))`. @param {{Readonly<Record<string, number>>}} limits @returns {{number[]}} */
+export const limitArgs = (limits) => LIMIT_KEYS.map((key) => limits[key] ?? 0);
 /** The built-in sounds of the pads and the drum machine (`eng_kit`), by number; the drum machine's rows play the first {DRUM_ROWS}. */
 export const KIT = Object.freeze([{}]);
 /** Sounds of one set of pads (the `hit` control's values). */
@@ -178,6 +190,9 @@ export const DRUM_ROWS = {DRUM_ROWS};
 export const WAVES = Object.freeze([{}]);
 /** Notes the synth sounds at once. */
 export const NOTES = {NOTES};
+/** The looper's layers (its first take and up to three overdubs), and the lengths it records, in bars of four beats (its `record` control's values). */
+export const LOOP_LAYERS = {LOOP_LAYERS};
+export const LOOP_BARS = Object.freeze([{}]);
 /** The effects unit's constants (mixing-core's FX_TIMES, ECHO_FEEDBACK, FLANGER_FEEDBACK, FLANGER_MIN_SECONDS and FLANGER_MAX_SECONDS, REVERB_TAIL_PER_BEAT, FLANGER_SWEEP_PER_BEAT): the times a DJ picks from, in beats; the echo's and the flanger's feedback at full amount; the flanger's shortest and longest delay, in seconds; and the reverb's tail and the flanger's sweep, in beats per beat of the time. A page draws an effect from these. */
 export const FX = Object.freeze({{ {fx} }});
 ",
@@ -187,7 +202,8 @@ export const FX = Object.freeze({{ {fx} }});
         mixing_core::RAMP_SECONDS,
         limits.join(", "),
         quoted(KIT.into_iter()),
-        quoted(WAVES.into_iter())
+        quoted(WAVES.into_iter()),
+        LOOP_BARS.map(|b| b.to_string()).join(", ")
     )
 }
 
@@ -219,7 +235,7 @@ pub fn message_schema() -> String {
   \"additionalProperties\": false,
   \"properties\": {{
     \"frame\": {{ \"type\": \"integer\", \"minimum\": 0, \"description\": \"The engine frame it lands on (frames since the engine started). Left out: the start of the next block. A frame that has passed also means the start of the next block. A host may send a batch with frames counted from the frame it arrives at.\" }},
-    \"block\": {{ \"type\": \"integer\", \"minimum\": 0, \"maximum\": {}, \"description\": \"The block: 0 is the output, then the decks, tones, gains, splits, crossfaders, limiters, filters, pads, drum machines, synths and effects units, as many of each as the limits hold.\" }},
+    \"block\": {{ \"type\": \"integer\", \"minimum\": 0, \"maximum\": {}, \"description\": \"The block: 0 is the output, then the decks, tones, gains, splits, crossfaders, limiters, filters, pads, drum machines, synths, effects units and loopers, as many of each as the limits hold.\" }},
     \"control\": {{ \"enum\": [{}], \"description\": {} }},
     \"value\": {{ \"type\": \"number\" }}
   }},
@@ -295,6 +311,19 @@ pub fn script_schema() -> String {
         }}
       }}
     }},
+    \"rooms\": {{
+      \"type\": \"array\",
+      \"description\": \"Room made in loopers before the first block: each of the looper's layers holds `frames` frames.\",
+      \"items\": {{
+        \"type\": \"object\",
+        \"required\": [\"block\", \"frames\"],
+        \"additionalProperties\": false,
+        \"properties\": {{
+          \"block\": {{ \"type\": \"integer\", \"minimum\": 1, \"maximum\": {} }},
+          \"frames\": {{ \"type\": \"integer\", \"minimum\": 1 }}
+        }}
+      }}
+    }},
     \"messages\": {{ \"type\": \"array\", \"maxItems\": {}, \"items\": {{ \"$ref\": \"message.schema.json\" }} }}
   }}
 }}
@@ -305,6 +334,7 @@ pub fn script_schema() -> String {
         MAX_BLOCK_ID,
         PAD_SOUNDS - 1,
         KIT.len() - 1,
+        MAX_BLOCK_ID,
         crate::EVENT_CAP
     )
 }
@@ -312,4 +342,37 @@ pub fn script_schema() -> String {
 /// `s` as a JSON string (the table's text has no control characters).
 fn json_string(s: &str) -> String {
     format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The limits come in the order `eng_init` takes them (and `limitArgs` gives them): the blocks of
+    /// each kind in the kinds' order after the output, then the three numbers of samples.
+    #[test]
+    fn the_limits_follow_the_kinds() {
+        let l = Limits {
+            decks: 1,
+            tones: 2,
+            gains: 3,
+            splits: 4,
+            crossfaders: 5,
+            limiters: 6,
+            filters: 7,
+            pads: 8,
+            drums: 9,
+            synths: 10,
+            fx: 11,
+            loopers: 12,
+            track_samples: 13,
+            sound_samples: 14,
+            loop_samples: 15,
+        };
+        let counts: Vec<usize> = Kind::ALL[1..].iter().map(|&k| l.count(k)).collect();
+        assert_eq!(
+            limit_values(&l).to_vec(),
+            [counts, vec![13, 14, 15]].concat()
+        );
+    }
 }

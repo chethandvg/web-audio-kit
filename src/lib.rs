@@ -11,8 +11,8 @@
 //! `claims.yaml` says how it is known; the README lists them.
 //!
 //! * **Blocks** ([`Kind`]): the output, decks, tones, gains, three-band splits,
-//!   crossfaders, limiters, DJ filters, sampler pads, drum machines, synths
-//!   and effects units.
+//!   crossfaders, limiters, DJ filters, sampler pads, drum machines, synths,
+//!   effects units and loopers.
 //!   The mixing maths comes from
 //!   [mixing-core](https://github.com/chethandvg/mixing-core): the split
 //!   (`ThreeBandEq`), the crossfader, the limiter, the filter (`DjFilter`), the
@@ -26,7 +26,8 @@
 //! * **The desk's clock:** the output block holds the desk's `tempo` and
 //!   `beat`. A pad's hit can wait for the next snapped beat and the drum
 //!   machine's steps follow it, each on the first frame at or after its beat;
-//!   every effects unit keeps time with its tempo.
+//!   every effects unit keeps time with its tempo. A looper records from the
+//!   next bar and turns on the bars of the clock as it stood then.
 //! * **One message format** ([`Message`]): "set this control of this block to
 //!   this value, at this frame". Adding, removing, switching off and wiring
 //!   are controls too ([`Control`]).
@@ -68,6 +69,7 @@ mod deck;
 mod engine;
 mod glide;
 mod kit;
+mod looper;
 mod sampler;
 mod signal;
 mod synth;
@@ -78,9 +80,9 @@ pub mod describe;
 pub mod rig;
 
 pub use engine::{
-    BLOCK, CHANNELS, DRUM_ROWS, EVENT_CAP, Engine, LIMITER_CEILING_DB, Limits, MAX_BLOCKS,
-    MAX_RATE_RATIO, MAX_SPEED, Message, OUTPUTS, PAD_SECONDS, PAD_SOUNDS, READING_STRIDE,
-    SetupError, TrackInput,
+    BLOCK, CHANNELS, DRUM_ROWS, EVENT_CAP, Engine, LIMITER_CEILING_DB, LOOP_SECONDS, Limits,
+    MAX_BLOCKS, MAX_RATE_RATIO, MAX_SPEED, Message, OUTPUTS, PAD_SECONDS, PAD_SOUNDS,
+    READING_STRIDE, SetupError, TrackInput,
 };
 pub use glide::glide_frames;
 pub use kit::{KIT, KIT_PEAK, kit_sound};
@@ -89,7 +91,7 @@ pub use synth::{
     NOTE_GAIN, NOTES, TABLE_SIZE, TABLES_PER_OCTAVE, WAVES, harmonic, harmonics, table_of,
 };
 pub use table::{
-    Control, Kind, MAX_BEAT, MAX_BLOCK_ID, MAX_ENVELOPE_SECONDS, MAX_SEEK, MAX_TEMPO,
-    MIN_ENVELOPE_SECONDS, MIN_TEMPO, Spec,
+    Control, Kind, LOOP_BARS, LOOP_LAYERS, MAX_BEAT, MAX_BLOCK_ID, MAX_ENVELOPE_SECONDS, MAX_SEEK,
+    MAX_TEMPO, MIN_ENVELOPE_SECONDS, MIN_TEMPO, Spec,
 };
 pub use track::{MAX_TRACK_SAMPLES, SEG_SAMPLES};

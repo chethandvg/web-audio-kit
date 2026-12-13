@@ -4,8 +4,9 @@
 // The sound part of the device module, with stand-ins for the browser.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { DEFAULT_ROUTE, OFFSET_KEY, ROUTES, SETTINGS, askOutputs, askPlayback, audioOutputs, capabilities, connectRoute, deviceClass, engineLimits, outputDelay, routesHere, setOutputOffset, settings, watchSound } from '../js/device.js';
-import { CHUNK_SAMPLES } from '../js/table.js';
+import { DEFAULT_ROUTE, OFFSET_KEY, ROUTES, SETTINGS, askOutputs, askPlayback, audioOutputs, capabilities, connectRoute, deviceClass, engineLimits, loopBars, loopFrames, loopRoom, outputDelay, routesHere, setOutputOffset, settings, watchSound } from '../js/device.js';
+import { CHUNK_SAMPLES, CONTROLS, LOOP_BARS, LOOP_LAYERS } from '../js/table.js';
+import { instance } from './wasm.mjs';
 
 const memoryStore = () => {
   const m = new Map();
@@ -18,10 +19,10 @@ test('every row of the settings table has the same keys and sane values', () => 
     assert.deepEqual(Object.keys(row).sort(), keys, name);
     assert.ok(row.chunkSamples <= CHUNK_SAMPLES && row.decks >= 1 && row.gains >= row.decks && row.filters >= row.decks, name);
     assert.ok(row.offsetRangeMs[0] <= 0 && row.offsetRangeMs[1] >= 0 && row.memoryGB > 0, name);
-    const blocks = 1 + row.decks + row.tones + row.gains + row.splits + row.crossfaders + row.limiters + row.filters + row.fx;
+    const blocks = 1 + row.decks + row.tones + row.gains + row.splits + row.crossfaders + row.limiters + row.filters + row.pads + row.drums + row.synths + row.fx + row.loopers;
     assert.ok(blocks <= 64, name);
   }
-  assert.deepEqual(engineLimits(SETTINGS.standard, 48000), { decks: 4, tones: 2, gains: 11, splits: 4, crossfaders: 2, limiters: 2, filters: 4, pads: 1, drums: 1, synths: 1, fx: 2, trackSamples: 57600000, soundSamples: 768000 });
+  assert.deepEqual(engineLimits(SETTINGS.standard, 48000), { decks: 4, tones: 2, gains: 22, splits: 4, crossfaders: 2, limiters: 2, filters: 4, pads: 2, drums: 2, synths: 2, fx: 2, loopers: 1, trackSamples: 57600000, soundSamples: 768000, loopSamples: 3072004 });
 });
 
 test('the kind of device comes from what it reports, and the offset from the device', () => {
@@ -137,4 +138,40 @@ test('a two-channel route picks channels 1 and 2 out for the destination, made o
   assert.equal(made[0].sink, 'b2');
   r.stop();
   assert.ok(made[0].closed && links.includes('pick x merge') && !links.includes('engine x pick'), 'stopping the second device keeps the main path');
+});
+
+test("the page's loop lengths are the engine's: loopBars gives exactly the lengths the engine records, on every row, at 20, 60, 120, 180 and 300 BPM", () => {
+  /** @type {Record<string, Record<number, number[]>>} */
+  const fits = {};
+  for (const [name, row] of Object.entries(SETTINGS)) {
+    for (const sr of [44100, 48000]) {
+      for (const bpm of [20, 60, 120, 180, 300]) {
+        const e = instance(sr, engineLimits(row, sr));
+        const x = e.x;
+        const looper = e.layout.indexOf('looper');
+        for (let k = 0; k < LOOP_LAYERS; k++) assert.equal(x.eng_reserve_layer(looper, loopRoom(row, sr)), 1);
+        // Each length on its own looper's turn: present, record, render a block; refused or not.
+        const engine = LOOP_BARS.filter((bars) => {
+          for (const [c, v] of [['present', 1], ['record', bars]]) x.eng_event(x.eng_frame(), looper, CONTROLS[c].id, v);
+          if (x.eng_frame() === 0) x.eng_event(0, 0, CONTROLS.tempo.id, bpm);
+          const before = x.eng_refused();
+          x.eng_render(128);
+          const ok = x.eng_refused() === before;
+          for (const [c, v] of [['clear', 1], ['on', 0]]) x.eng_event(x.eng_frame(), looper, CONTROLS[c].id, v);
+          x.eng_render(128);
+          x.eng_render(128);
+          x.eng_event(x.eng_frame(), looper, CONTROLS.present.id, 0);
+          x.eng_render(128);
+          return ok;
+        });
+        assert.deepEqual(loopBars(loopRoom(row, sr), bpm, sr), engine, `${name} at ${bpm} BPM and ${sr} Hz`);
+        if (sr === 48000) (fits[name] ??= {})[bpm] = engine;
+      }
+    }
+  }
+  console.log(`lengths that fit (bars), at 48 kHz: ${JSON.stringify(fits)}`);
+  // The rows' figures: the standard row fits 8 bars down to 60 BPM and 2 bars at 20; the small one 8 bars from 120 BPM.
+  assert.deepEqual([fits.standard[60], fits.standard[20], fits.small[120], fits.small[60], fits.small[20]], [[1, 2, 4, 8], [1, 2], [1, 2, 4, 8], [1, 2, 4], [1]]);
+  // A take is the loop's frames rounded down, plus 2: 8 bars at 120 BPM and 48 kHz are 768 000 frames.
+  assert.deepEqual([loopFrames(8, 120, 48000), loopFrames(1, 126, 48000), loopFrames(2, 128, 44100)], [768002, 91430, 165377]);
 });

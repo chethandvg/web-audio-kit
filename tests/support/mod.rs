@@ -9,8 +9,8 @@
 use serde_json::Value;
 use std::path::Path;
 use web_audio_kit::{
-    Control, Engine, Limits, Message, OUTPUTS, SEG_SAMPLES, TrackInput, kit_sound, test_material,
-    to_pcm,
+    Control, Engine, LOOP_LAYERS, Limits, Message, OUTPUTS, SEG_SAMPLES, TrackInput, kit_sound,
+    test_material, to_pcm,
 };
 
 /// A script: a setup plus a list of messages.
@@ -24,6 +24,8 @@ pub struct Script {
     pub tracks: Vec<(usize, Vec<i16>, f64)>,
     /// Block, sound, built-in sound: loaded before the first block.
     pub sounds: Vec<(usize, usize, usize)>,
+    /// Looper block, frames of room in each of its layers: made before the first block.
+    pub rooms: Vec<(usize, usize)>,
     pub messages: Vec<Message>,
 }
 
@@ -57,6 +59,8 @@ pub fn parse(text: &str) -> Result<Script, String> {
                 "drums" => limits.drums = n,
                 "synths" => limits.synths = n,
                 "fx" => limits.fx = n,
+                "loopers" => limits.loopers = n,
+                "loopSamples" => limits.loop_samples = n,
                 "trackSamples" => limits.track_samples = n,
                 "soundSamples" => limits.sound_samples = n,
                 _ => return Err(format!("unknown limit {k}")),
@@ -79,6 +83,13 @@ pub fn parse(text: &str) -> Result<Script, String> {
             uint(&t["block"], "a sound's block")? as usize,
             uint(&t["sound"], "a sound's number")? as usize,
             uint(&t["kit"], "a sound's kit number")? as usize,
+        ));
+    }
+    let mut rooms = Vec::new();
+    for t in v["rooms"].as_array().into_iter().flatten() {
+        rooms.push((
+            uint(&t["block"], "a room's block")? as usize,
+            uint(&t["frames"], "a room's frames")? as usize,
         ));
     }
     let mut messages = Vec::new();
@@ -108,6 +119,7 @@ pub fn parse(text: &str) -> Result<Script, String> {
         limits,
         tracks,
         sounds,
+        rooms,
         messages,
     })
 }
@@ -156,6 +168,11 @@ impl Script {
         for &(block, sound, kit) in &self.sounds {
             load_kit(&mut e, block, sound, kit)?;
         }
+        for &(block, frames) in &self.rooms {
+            if !(0..LOOP_LAYERS).all(|_| e.reserve_layer(block, frames)) {
+                return Err(format!("no room of {frames} frames in looper {block}"));
+            }
+        }
         Ok(e)
     }
 
@@ -171,6 +188,15 @@ impl Script {
                 out.extend(e.out[..ch].iter().map(|c| c[i]));
             }
         }
+        Ok((out, e))
+    }
+
+    /// Renders the whole script in blocks of 128, the master rows ([`Engine::master`]) interleaved:
+    /// what the recording tap reads.
+    pub fn render_master(&self) -> Result<(Vec<f32>, Engine), String> {
+        let mut e = self.engine()?;
+        let mut out = Vec::with_capacity(2 * self.frames);
+        e.render_master_into(self.frames, &mut out);
         Ok((out, e))
     }
 }

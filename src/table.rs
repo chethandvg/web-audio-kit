@@ -31,11 +31,13 @@ pub enum Kind {
     Synth,
     /// The effects unit: echo, reverb or flanger, its time in beats of the desk's tempo.
     Fx,
+    /// The looper: records its inputs for 1, 2, 4 or 8 bars of the desk's clock in up to 4 layers, and plays them.
+    Looper,
 }
 
 impl Kind {
     /// Every kind, in id order. Blocks are laid out in this order too, after block 0.
-    pub const ALL: [Kind; 12] = [
+    pub const ALL: [Kind; 13] = [
         Kind::Output,
         Kind::Deck,
         Kind::Tone,
@@ -48,6 +50,7 @@ impl Kind {
         Kind::Drums,
         Kind::Synth,
         Kind::Fx,
+        Kind::Looper,
     ];
 
     /// The kind's number.
@@ -75,6 +78,7 @@ impl Kind {
             Kind::Drums => "drums",
             Kind::Synth => "synth",
             Kind::Fx => "fx",
+            Kind::Looper => "looper",
         }
     }
 
@@ -87,10 +91,10 @@ impl Kind {
     }
 
     /// What the block gives when it is switched off: its dry input (the sum of
-    /// its two inputs) for an effect and the crossfader, silence for a source
-    /// and the output.
+    /// its two inputs) for an effect and the crossfader, silence for a source,
+    /// the output and the looper (which plays only what it recorded).
     pub fn off_is_dry(self) -> bool {
-        !self.is_source() && self != Kind::Output
+        !self.is_source() && !matches!(self, Kind::Output | Kind::Looper)
     }
 
     /// The block hears the sum of its two inputs: every kind with inputs but
@@ -129,6 +133,9 @@ impl Kind {
             }
             Kind::Fx => {
                 "The effects unit: echo, reverb or flanger, its time in beats of the desk's tempo (the output's tempo), an amount and engage; out and at rest it passes its input (mixing-core FxUnit)."
+            }
+            Kind::Looper => {
+                "The looper: records input a plus input b for 1, 2, 4 or 8 bars of the desk's clock, from its next bar, in up to 4 layers (an overdub records one whole turn), with undo and clear. It plays only its layers, each turn starting on the frame of its bar as the clock stood on the take's first frame (it keeps that tempo); the last 5 ms of every turn crossfade into the sound recorded just before the loop's start, so the next turn begins on its first recorded frame exactly: no gap and no click. Off it is silent."
             }
         }
     }
@@ -262,6 +269,14 @@ pub enum Control {
     Amount,
     /// Effects unit: 1 brings the effect in, 0 takes it out (its repeats or tail ring out).
     Engage,
+    /// Looper: records the first layer for this many bars from the desk's next bar.
+    Record,
+    /// Looper: 1 records one more layer over the loop's next turn.
+    Overdub,
+    /// Looper: 1 cancels the take, or takes the newest layer away.
+    Undo,
+    /// Looper: 1 takes every layer away and ends the loop.
+    Clear,
 }
 
 const ALL_KINDS: &[Kind] = &Kind::ALL;
@@ -277,9 +292,16 @@ const ADDABLE: &[Kind] = &[
     Kind::Drums,
     Kind::Synth,
     Kind::Fx,
+    Kind::Looper,
 ];
 /// The kinds with a level of their own.
-const LEVELLED: &[Kind] = &[Kind::Tone, Kind::Pads, Kind::Drums, Kind::Synth];
+const LEVELLED: &[Kind] = &[
+    Kind::Tone,
+    Kind::Pads,
+    Kind::Drums,
+    Kind::Synth,
+    Kind::Looper,
+];
 /// The kinds with a DJ filter.
 const FILTERED: &[Kind] = &[Kind::Filter, Kind::Synth];
 /// The longest attack, decay or release of the synth's envelope, in seconds.
@@ -304,7 +326,13 @@ const WITH_INPUTS: &[Kind] = &[
     Kind::Limiter,
     Kind::Filter,
     Kind::Fx,
+    Kind::Looper,
 ];
+
+/// The layers of a looper: the first take and up to three overdubs.
+pub const LOOP_LAYERS: usize = 4;
+/// The lengths a looper records, in bars of four beats (its `record` control's values).
+pub const LOOP_BARS: [u32; 4] = [1, 2, 4, 8];
 
 /// The highest block id any input may name (the engine holds at most 64 blocks).
 pub const MAX_BLOCK_ID: f64 = 63.0;
@@ -321,7 +349,7 @@ pub const MAX_BEAT: f64 = 1_073_741_824.0;
 
 impl Control {
     /// Every control, in id order.
-    pub const ALL: [Control; 53] = [
+    pub const ALL: [Control; 57] = [
         Control::Present,
         Control::On,
         Control::InA,
@@ -375,6 +403,10 @@ impl Control {
         Control::Beats,
         Control::Amount,
         Control::Engage,
+        Control::Record,
+        Control::Overdub,
+        Control::Undo,
+        Control::Clear,
     ];
 
     /// The control's number in a message.
@@ -404,6 +436,8 @@ impl Control {
             doc,
         };
         let deck: &'static [Kind] = &[Kind::Deck];
+        let looper: &'static [Kind] = &[Kind::Looper];
+        let action = |name, doc| s(name, 0.0, 1.0, 0.0, true, looper, doc);
         let tone: &'static [Kind] = &[Kind::Tone];
         let split: &'static [Kind] = &[Kind::Split];
         let xf: &'static [Kind] = &[Kind::Crossfader];
@@ -441,7 +475,7 @@ impl Control {
                 1.0,
                 true,
                 ALL_KINDS,
-                "1 on, 0 off, with a 5 ms glide. Off, an effect passes its dry input and a source is silent and stands still.",
+                "1 on, 0 off, with a 5 ms glide. Off, an effect passes its dry input, a source is silent and stands still, and a looper is silent (its loop keeps its place, and a take there is cancelled).",
             ),
             Control::InA => s(
                 "in_a",
@@ -468,7 +502,7 @@ impl Control {
                 0.5,
                 false,
                 LEVELLED,
-                "The level of a tone, pads, drum machine or synth, linear; glides.",
+                "The level of a tone, pads, drum machine, synth or looper, linear; glides.",
             ),
             Control::Freq => s(
                 "freq",
@@ -485,8 +519,8 @@ impl Control {
                 1.0,
                 0.0,
                 true,
-                deck,
-                "1 plays, 0 pauses; both glide over 5 ms.",
+                &[Kind::Deck, Kind::Looper],
+                "A deck: 1 plays, 0 pauses; both glide over 5 ms. A looper: 1 its layers are heard, 0 not, with a 5 ms glide; its turns run on either way, so it stays on its bars.",
             ),
             Control::Rate => s(
                 "rate",
@@ -870,6 +904,27 @@ impl Control {
                 fx,
                 "1 brings the effect in, 0 takes it out (the default, so an effects unit added changes nothing); what enters it glides over 5 ms, and an echo's repeats or a reverb's tail ring out. Out and at rest, the block passes its input bit for bit.",
             ),
+            Control::Record => s(
+                "record",
+                0.0,
+                8.0,
+                0.0,
+                true,
+                looper,
+                "Records the first layer for this many bars (1, 2, 4 or 8; others are refused) from the first frame of the desk's next bar (a whole multiple of 4 beats; the frame it lands on if a bar falls there). While the take waits for that bar, a change of the desk's tempo or place moves it to the desk's new next bar (and cancels it if it no longer fits the room). From the take's first frame the looper keeps a copy of the desk's clock as it stands then: every turn of the loop starts on the frame of its bar on that copy, so the loop keeps that tempo. The layer is heard from the next turn on. Refused with a loop or a take there, while off, and when the room reserved for its layers is shorter than the take (the turn's frames rounded down, plus 2). 0 does nothing.",
+            ),
+            Control::Overdub => action(
+                "overdub",
+                "1 records one more layer over one whole turn, from the first turn start at or after the frame it lands on; the layer is heard from the turn after, coming in through the crossfade at the end of its take. At most 4 layers. Refused with no loop, with a take there, with every layer in use, and while off. 0 does nothing.",
+            ),
+            Control::Undo => action(
+                "undo",
+                "1 cancels the take there (waiting or recording); without one it fades the newest layer out over 5 ms, after which it is gone and the layers left sound bit for bit as before it came. The loop ends with its last layer. Refused with nothing to undo. 0 does nothing.",
+            ),
+            Control::Clear => action(
+                "clear",
+                "1 cancels the take there and fades every layer out over 5 ms; the loop then ends, and Record may take a new length. 0 does nothing.",
+            ),
         }
     }
 
@@ -945,5 +1000,24 @@ mod tests {
         );
         assert!(Control::Effect.accepts(2.0) && !Control::Effect.accepts(1.5));
         assert!(Control::Beats.accepts(0.75) && !Control::Beats.accepts(3.0));
+        // The looper: silent when off, it sums its inputs and is levelled; its actions belong to it alone.
+        assert!(
+            !Kind::Looper.is_source() && !Kind::Looper.off_is_dry() && Kind::Looper.sums_inputs()
+        );
+        assert!(Control::InA.applies_to(Kind::Looper) && !Control::Start.applies_to(Kind::Looper));
+        assert!(Control::Level.applies_to(Kind::Looper) && Control::Play.applies_to(Kind::Looper));
+        for c in [
+            Control::Record,
+            Control::Overdub,
+            Control::Undo,
+            Control::Clear,
+        ] {
+            assert!(c.applies_to(Kind::Looper) && !c.applies_to(Kind::Deck) && c.accepts(0.0));
+        }
+        assert!(
+            Control::Record.accepts(8.0)
+                && !Control::Record.accepts(9.0)
+                && !Control::Record.accepts(1.5)
+        );
     }
 }

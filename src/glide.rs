@@ -5,6 +5,7 @@
 //! mixing-core's `Ramp` (the one 5 ms glide of every processor in the project)
 //! with a wait added, which the engine needs and mixing-core does not.
 
+use crate::engine::CHANNELS;
 use mixing_core::Ramp;
 
 /// The glide time in frames at `sample_rate`: mixing-core's `ramp_frames`
@@ -76,6 +77,21 @@ impl Glide {
     /// True when the value sits on `v` and is not moving.
     pub(crate) fn rests_at(&self, v: f64) -> bool {
         self.wait == 0 && self.ramp.steady() && self.ramp.value() == v
+    }
+}
+
+/// Moves interleaved stereo `out` toward `other` frame by frame by the glide's
+/// share (0 keeps `out`, 1 gives `other`): the engine's one crossfade, for a
+/// deck's wrap and its stage, and for the end of a looper's turn.
+pub(crate) fn mix_toward(out: &mut [f64], other: &[f64], glide: &mut Glide) {
+    for (o, x) in out
+        .chunks_exact_mut(CHANNELS)
+        .zip(other.chunks_exact(CHANNELS))
+    {
+        let w = glide.next_value();
+        for c in 0..CHANNELS {
+            o[c] += w * (x[c] - o[c]);
+        }
     }
 }
 

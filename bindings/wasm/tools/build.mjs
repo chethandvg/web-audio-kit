@@ -3,7 +3,8 @@
 //
 // Builds the engine as plain WebAssembly (no wasm-bindgen) into pkg/web-audio-kit.wasm.
 // With --answers it also renders every script in ../../tests/scripts natively
-// into pkg/answers/ and writes the test track pkg/media/test-track.wav, for the browser runs.
+// into pkg/answers/ (and record.json's master rows, what the recording tap reads, into
+// pkg/answers/record.master.f32) and writes the test track pkg/media/test-track.wav, for the browser runs.
 import { execFileSync } from 'node:child_process';
 import { copyFileSync, mkdirSync, readdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -20,5 +21,6 @@ if (process.argv.includes('--answers')) {
   for (const name of readdirSync(here('../../tests/scripts')).filter((f) => f.endsWith('.json'))) {
     run('cargo', ['run', '-q', '--release', '--example', 'render', '--', `tests/scripts/${name}`, `bindings/wasm/pkg/answers/${name.replace('.json', '.f32')}`], root);
   }
+  run('cargo', ['run', '-q', '--release', '--example', 'render', '--', 'tests/scripts/record.json', 'bindings/wasm/pkg/answers/record.master.f32', 'master'], root);
   run('cargo', ['run', '-q', '--release', '--example', 'media', '--', 'bindings/wasm/pkg/media/test-track.wav', '30', '44100'], root);
 }

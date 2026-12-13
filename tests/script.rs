@@ -24,6 +24,8 @@ fn scripts_render_the_same_in_any_block_size_with_nothing_refused() {
         "beats.json",
         "cue.json",
         "fx.json",
+        "record.json",
+        "looper.json",
     ] {
         let s: Script = script(name);
         let (a, ea) = s.render(|| 128).unwrap();
